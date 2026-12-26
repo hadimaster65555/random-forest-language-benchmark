@@ -1,0 +1,1186 @@
+namespace blood_forest
+
+// A small, dependency-free random forest for dense numeric data.
+//
+// Classification follows Breiman's forest recipe: bootstrap rows for each
+// tree, consider a random subset of features at each split, grow unpruned
+// Gini trees, and average per-tree leaf class distributions.  Regression
+// uses squared-error splits and averages leaf means.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    EmptyData,
+    NoFeatures,
+    ShapeMismatch,
+    NonFinite,
+    InvalidClassCount,
+    InvalidLabel,
+    MissingClass,
+    InvalidTrees,
+    InvalidMaxFeatures,
+    InvalidMinLeaf,
+    InvalidMinSamplesSplit,
+    InvalidSampleFraction,
+}
+
+@derive(Copy)
+pub struct Config {
+    pub trees: u64 = 100,
+    pub max_features: u64 = 0,
+    pub max_depth: u64 = 0,
+    pub min_samples_split: u64 = 2,
+    pub min_samples_leaf: u64 = 1,
+    pub bootstrap: bool = true,
+    pub sample_fraction: f64 = 1.0,
+    pub seed: u64 = 42,
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        trees: 100,
+        max_features: 0,
+        max_depth: 0,
+        min_samples_split: 2,
+        min_samples_leaf: 1,
+        bootstrap: true,
+        sample_fraction: 1.0,
+        seed: 42,
+    }
+}
+
+pub struct ClassifierData {
+    pub features: Vec<f64>,
+    pub labels: Vec<u64>,
+    pub rows: u64,
+    pub columns: u64,
+}
+
+pub struct RegressionData {
+    pub features: Vec<f64>,
+    pub targets: Vec<f64>,
+    pub rows: u64,
+    pub columns: u64,
+}
+
+@derive(Copy)
+priv struct Observation {
+    value: f64,
+    row: u64,
+}
+
+@derive(Copy, Show, std.Json)
+pub struct Node {
+    pub leaf: bool,
+    pub feature: u64,
+    pub threshold: f64,
+    pub left: u64,
+    pub right: u64,
+    pub value_offset: u64,
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub values: Vec<f64>,
+}
+
+pub struct Classifier {
+    pub trees: Vec<Tree>,
+    pub n_classes: u64,
+    pub features: u64,
+    priv in_bag: Vec<Vec<u8>>,
+}
+
+pub struct Regressor {
+    pub trees: Vec<Tree>,
+    pub features: u64,
+    priv in_bag: Vec<Vec<u8>>,
+}
+
+pub struct OobPredictions {
+    pub values: Vec<f64>,
+    pub counts: Vec<u64>,
+}
+
+/// Number of features in scikit-learn's `sqrt` and ranger's classifier default.
+pub fn sqrt_features(columns: u64) -> u64 {
+    if columns == 0 {
+        return 0
+    }
+    let count = std.f64.sqrt(columns.to_f64()).floor().to_u64()
+    if count < 1 { 1 } else { count }
+}
+
+/// Number of features in scikit-learn's `log2` option.
+pub fn log2_features(columns: u64) -> u64 {
+    if columns == 0 {
+        return 0
+    }
+    let count = std.f64.log2(columns.to_f64()).floor().to_u64()
+    if count < 1 { 1 } else { count }
+}
+
+priv fn validate_features(features: [f64], rows: u64, columns: u64) -> () fails { Error } {
+    if rows == 0 {
+        fail Error.EmptyData
+    }
+    if columns == 0 {
+        fail Error.NoFeatures
+    }
+    if features.len() / columns != rows || features.len() % columns != 0 {
+        fail Error.ShapeMismatch
+    }
+    for value in features {
+        if !value.is_finite() {
+            fail Error.NonFinite
+        }
+    }
+}
+
+priv fn validate_config(config: Config, columns: u64) -> () fails { Error } {
+    if config.trees == 0 {
+        fail Error.InvalidTrees
+    }
+    if config.max_features > columns {
+        fail Error.InvalidMaxFeatures
+    }
+    if config.min_samples_leaf == 0 {
+        fail Error.InvalidMinLeaf
+    }
+    if config.min_samples_split < 2 {
+        fail Error.InvalidMinSamplesSplit
+    }
+    if !config.sample_fraction.is_finite()
+        || config.sample_fraction <= 0.0
+        || config.sample_fraction > 1.0
+    {
+        fail Error.InvalidSampleFraction
+    }
+}
+
+priv fn f64_sort_key(value: f64) -> u64 {
+    let bits = std.f64.to_bits(value)
+    let magnitude = bits & 0x7FFF_FFFF_FFFF_FFFF
+    if magnitude == 0 {
+        return 0x8000_0000_0000_0000
+    }
+    if (bits >> 63) != 0 {
+        ~bits
+    } else {
+        bits ^ 0x8000_0000_0000_0000
+    }
+}
+
+priv fn fill_observations(
+    mut observations: Vec<Observation>,
+    features: [f64],
+    feature: u64,
+    columns: u64,
+    indices: [u64],
+    start: u64,
+    end: u64,
+) -> () {
+    observations.clear()
+    for index in start..end {
+        let row = indices[index]
+        observations.push(Observation {
+            value: features[row * columns + feature],
+            row,
+        })
+    }
+    observations.sort_by_key({ (o: Observation) -> u64 => f64_sort_key(o.value) })
+}
+
+priv fn leaf_node(value_offset: u64) -> Node {
+    Node {
+        leaf: true,
+        feature: 0,
+        threshold: 0.0,
+        left: 0,
+        right: 0,
+        value_offset,
+    }
+}
+
+priv fn internal_node(feature: u64, threshold: f64, left: u64, right: u64) -> Node {
+    Node {
+        leaf: false,
+        feature,
+        threshold,
+        left,
+        right,
+        value_offset: 0,
+    }
+}
+
+priv fn threshold_between(low: f64, high: f64) -> f64 {
+    low * 0.5 + high * 0.5
+}
+
+priv fn class_leaf(
+    mut tree: Tree,
+    counts: [u64],
+    total: u64,
+) -> u64 {
+    let offset = tree.values.len()
+    let total_f = total.to_f64()
+    for count in counts {
+        tree.values.push(count.to_f64() / total_f)
+    }
+    tree.nodes.push(leaf_node(offset))
+    tree.nodes.len() - 1
+}
+
+priv fn build_classifier_node(
+    features: [f64],
+    labels: [u64],
+    columns: u64,
+    n_classes: u64,
+    mut indices: Vec<u64>,
+    start: u64,
+    end: u64,
+    depth: u64,
+    config: Config,
+    mut observations: Vec<Observation>,
+    mut feature_order: Vec<u64>,
+    mut left_counts: Vec<u64>,
+    mut totals: Vec<u64>,
+    mut rng: std.rand.Rng,
+    mut tree: Tree,
+) -> u64 {
+    let samples = end - start
+    for class_index in 0..n_classes {
+        totals[class_index] = 0
+    }
+    for index in start..end {
+        let row = indices[index]
+        let label = labels[row]
+        totals[label] = totals[label] + 1
+    }
+
+    let min_leaf = config.min_samples_leaf
+    let depth_reached = config.max_depth > 0 && depth >= config.max_depth
+    let too_small = samples < config.min_samples_split || samples < min_leaf * 2
+    let pure = totals[labels[indices[start]]] == samples
+
+    if pure || depth_reached || too_small {
+        return class_leaf(mut tree, totals, samples)
+    }
+
+    feature_order.clear()
+    for feature in 0..columns {
+        feature_order.push(feature)
+    }
+    rng.shuffle(mut feature_order)
+    let candidates = if config.max_features == 0 || config.max_features >= columns {
+        columns
+    } else {
+        config.max_features
+    }
+
+    let samples_f = samples.to_f64()
+    let parent_score: f64 = 0.0
+    for count in totals {
+        let value = count.to_f64()
+        parent_score = parent_score + value * value / samples_f
+    }
+    let best_score = parent_score
+    let best_feature: u64 = 0
+    let best_threshold: f64 = 0.0
+    let found = false
+
+    for candidate in 0..candidates {
+        let feature = feature_order[candidate]
+        fill_observations(mut observations, features, feature, columns, indices, start, end)
+        for class_index in 0..n_classes {
+            left_counts[class_index] = 0
+        }
+        let left_sq: f64 = 0.0
+        let right_sq: f64 = 0.0
+        for class_index in 0..n_classes {
+            let total = totals[class_index].to_f64()
+            right_sq = right_sq + total * total
+        }
+        for position in 0..(samples - 1) {
+            let observation = observations[position]
+            let label = labels[observation.row]
+            let before = left_counts[label]
+            let after = before + 1
+            left_counts[label] = after
+            let before_f = before.to_f64()
+            let after_f = after.to_f64()
+            left_sq = left_sq + after_f * after_f - before_f * before_f
+            let right_before = (totals[label] - before).to_f64()
+            let right_after = (totals[label] - after).to_f64()
+            right_sq = right_sq + right_after * right_after - right_before * right_before
+            let next = observations[position + 1]
+            if observation.value == next.value {
+                continue
+            }
+            let left = position + 1
+            let right = samples - left
+            if left < min_leaf || right < min_leaf {
+                continue
+            }
+            let left_f = left.to_f64()
+            let right_f = right.to_f64()
+            let score = left_sq / left_f + right_sq / right_f
+            if score > best_score {
+                best_score = score
+                best_feature = feature
+                best_threshold = threshold_between(observation.value, next.value)
+                found = true
+            }
+        }
+    }
+
+    if !found {
+        return class_leaf(mut tree, totals, samples)
+    }
+
+    let left_pos = start
+    for index in start..end {
+        let row = indices[index]
+        let value = features[row * columns + best_feature]
+        if value <= best_threshold {
+            if left_pos != index {
+                indices.swap(left_pos, index)
+            }
+            left_pos = left_pos + 1
+        }
+    }
+
+    let node_id = tree.nodes.len()
+    tree.nodes.push(leaf_node(0))
+    let left_id = build_classifier_node(
+        features,
+        labels,
+        columns,
+        n_classes,
+        mut indices,
+        start,
+        left_pos,
+        depth + 1,
+        config,
+        mut observations,
+        mut feature_order,
+        mut left_counts,
+        mut totals,
+        mut rng,
+        mut tree,
+    )
+    let right_id = build_classifier_node(
+        features,
+        labels,
+        columns,
+        n_classes,
+        mut indices,
+        left_pos,
+        end,
+        depth + 1,
+        config,
+        mut observations,
+        mut feature_order,
+        mut left_counts,
+        mut totals,
+        mut rng,
+        mut tree,
+    )
+    tree.nodes[node_id] = internal_node(best_feature, best_threshold, left_id, right_id)
+    node_id
+}
+
+priv fn bootstrap_sample_count(rows: u64, config: Config) -> u64 {
+    if !config.bootstrap {
+        return rows
+    }
+    let scaled = (rows.to_f64() * config.sample_fraction).floor().to_u64()
+    if scaled < 1 { 1 } else if scaled > rows { rows } else { scaled }
+}
+
+priv fn draw_bag(
+    rows: u64,
+    config: Config,
+    mut rng: std.rand.Rng,
+) -> (Vec<u64>, Vec<u8>) {
+    let indices: Vec<u64> = Vec.new()
+    let in_bag = Vec.filled(rows, 0u8)
+    if config.bootstrap {
+        let sample_count = bootstrap_sample_count(rows, config)
+        for _ in 0..sample_count {
+            let row = rng.below(rows)
+            indices.push(row)
+            in_bag[row] = 1
+        }
+    } else {
+        for row in 0..rows {
+            indices.push(row)
+            in_bag[row] = 1
+        }
+    }
+    (indices, in_bag)
+}
+
+priv fn validate_classifier_data(
+    data: ClassifierData,
+    n_classes: u64,
+    config: Config,
+) -> () fails { Error } {
+    validate_features(data.features.view_of(), data.rows, data.columns)?
+    validate_config(config, data.columns)?
+    if n_classes < 2 {
+        fail Error.InvalidClassCount
+    }
+    if data.labels.len() != data.rows {
+        fail Error.ShapeMismatch
+    }
+    let present = Vec.filled(n_classes, false)
+    for label in data.labels {
+        if label >= n_classes {
+            fail Error.InvalidLabel
+        }
+        present[label] = true
+    }
+    for seen in present {
+        if !seen {
+            fail Error.MissingClass
+        }
+    }
+}
+
+priv struct FittedTree {
+    tree: Tree,
+    in_bag: Vec<u8>,
+}
+
+priv fn fit_classifier_tree(
+    features: [f64],
+    labels: [u64],
+    columns: u64,
+    n_classes: u64,
+    rows: u64,
+    config: Config,
+    tree_index: u64,
+) -> FittedTree {
+    let rng = std.rand.seeded(config.seed + tree_index)
+    let (indices, in_bag) = draw_bag(rows, config, mut rng)
+    let tree = Tree {
+        nodes: Vec.new(),
+        values: Vec.new(),
+    }
+    let max_samples = bootstrap_sample_count(rows, config)
+    let observations: Vec<Observation> = Vec.with_capacity(max_samples)
+    let feature_order: Vec<u64> = Vec.with_capacity(columns)
+    let left_counts: Vec<u64> = Vec.filled(n_classes, 0u64)
+    let totals: Vec<u64> = Vec.filled(n_classes, 0u64)
+    let sample_count = indices.len()
+    let _root = build_classifier_node(
+        features,
+        labels,
+        columns,
+        n_classes,
+        mut indices,
+        0,
+        sample_count,
+        0,
+        config,
+        mut observations,
+        mut feature_order,
+        mut left_counts,
+        mut totals,
+        mut rng,
+        mut tree,
+    )
+    FittedTree { tree, in_bag }
+}
+
+/// Fit a classification forest. Class labels must be integers in `0..n_classes`,
+/// and every class must occur at least once in the training data.
+pub fn fit_classifier(
+    data: ClassifierData,
+    n_classes: u64,
+    config: Config,
+) -> Classifier fails { Error } {
+    validate_classifier_data(data, n_classes, config)?
+
+    let rng = std.rand.seeded(config.seed)
+    let trees: Vec<Tree> = Vec.with_capacity(config.trees)
+    let bags: Vec<Vec<u8>> = Vec.with_capacity(config.trees)
+    let max_samples = bootstrap_sample_count(data.rows, config)
+    let observations: Vec<Observation> = Vec.with_capacity(max_samples)
+    let feature_order: Vec<u64> = Vec.with_capacity(data.columns)
+    let left_counts: Vec<u64> = Vec.filled(n_classes, 0u64)
+    let totals: Vec<u64> = Vec.filled(n_classes, 0u64)
+    for _ in 0..config.trees {
+        let (indices, in_bag) = draw_bag(data.rows, config, mut rng)
+        let tree = Tree {
+            nodes: Vec.new(),
+            values: Vec.new(),
+        }
+        let sample_count = indices.len()
+        let _root = build_classifier_node(
+            data.features.view_of(),
+            data.labels.view_of(),
+            data.columns,
+            n_classes,
+            mut indices,
+            0,
+            sample_count,
+            0,
+            config,
+            mut observations,
+            mut feature_order,
+            mut left_counts,
+            mut totals,
+            mut rng,
+            mut tree,
+        )
+        trees.push(tree)
+        bags.push(in_bag)
+    }
+    Classifier {
+        trees,
+        n_classes,
+        features: data.columns,
+        in_bag: bags,
+    }
+}
+
+/// Fit a classification forest using all workers provided by `std.tasks.Tasks`.
+/// Each tree gets a deterministic seed derived from `config.seed` and its index,
+/// so results are reproducible regardless of worker scheduling.
+pub fn fit_classifier_parallel(
+    data: ClassifierData,
+    n_classes: u64,
+    config: Config,
+) -> Classifier needs { std.tasks.Tasks } fails { Error } {
+    validate_classifier_data(data, n_classes, config)?
+    let features = data.features.view_of()
+    let labels = data.labels.view_of()
+    let columns = data.columns
+    let rows = data.rows
+    let tree_indices: Vec<u64> = [index for index in 0..config.trees]
+    let fitted = std.tasks.par_map(tree_indices, { (tree_index: u64) -> FittedTree =>
+        fit_classifier_tree(features, labels, columns, n_classes, rows, config, tree_index)
+    })
+    let trees: Vec<Tree> = Vec.with_capacity(config.trees)
+    let bags: Vec<Vec<u8>> = Vec.with_capacity(config.trees)
+    for item in move fitted {
+        trees.push(item.tree)
+        bags.push(item.in_bag)
+    }
+    Classifier {
+        trees,
+        n_classes,
+        features: columns,
+        in_bag: bags,
+    }
+}
+
+priv fn prepare_regression_node(
+    targets: [f64],
+    indices: Vec<u64>,
+) -> (f64, f64, f64) {
+    let samples_f = indices.len().to_f64()
+    let sum: f64 = 0.0
+    for row in indices {
+        sum = sum + targets[row]
+    }
+    let mean = sum / samples_f
+    let centered_sum: f64 = 0.0
+    let centered_sq: f64 = 0.0
+    for row in indices {
+        let delta = targets[row] - mean
+        centered_sum = centered_sum + delta
+        centered_sq = centered_sq + delta * delta
+    }
+    (mean, centered_sum, centered_sq)
+}
+
+priv fn regression_leaf(mut tree: Tree, prediction: f64) -> u64 {
+    let offset = tree.values.len()
+    tree.values.push(prediction)
+    tree.nodes.push(leaf_node(offset))
+    tree.nodes.len() - 1
+}
+
+priv fn build_regressor_node(
+    features: [f64],
+    targets: [f64],
+    columns: u64,
+    indices: Vec<u64>,
+    sorted_indices: Vec<u64>,
+    depth: u64,
+    config: Config,
+    mut observations: Vec<Observation>,
+    mut feature_order: Vec<u64>,
+    mut rng: std.rand.Rng,
+    mut tree: Tree,
+) -> u64 {
+    let samples = indices.len()
+    let (mean, centered_sum, centered_sq) = prepare_regression_node(targets, indices)
+    let min_leaf = config.min_samples_leaf
+    let depth_reached = config.max_depth > 0 && depth >= config.max_depth
+    let too_small = samples < config.min_samples_split || samples < min_leaf * 2
+    if centered_sq <= 0.0 || depth_reached || too_small {
+        return regression_leaf(mut tree, mean)
+    }
+
+    feature_order.clear()
+    for feature in 0..columns {
+        feature_order.push(feature)
+    }
+    rng.shuffle(mut feature_order)
+    let candidates = if config.max_features == 0 || config.max_features >= columns {
+        columns
+    } else {
+        config.max_features
+    }
+
+    let best_error = centered_sq
+    let best_feature: u64 = 0
+    let best_threshold: f64 = 0.0
+    let found = false
+    let sorted_count = sorted_indices.len()
+
+    for candidate in 0..candidates {
+        let feature = feature_order[candidate]
+        fill_observations(mut observations, features, feature, columns, sorted_indices, 0, sorted_count)
+        let left_sum: f64 = 0.0
+        let left_sq: f64 = 0.0
+        for position in 0..(samples - 1) {
+            let observation = observations[position]
+            let delta = targets[observation.row] - mean
+            left_sum = left_sum + delta
+            left_sq = left_sq + delta * delta
+            let next = observations[position + 1]
+            if observation.value == next.value {
+                continue
+            }
+            let left = position + 1
+            let right = samples - left
+            if left < min_leaf || right < min_leaf {
+                continue
+            }
+            let left_f = left.to_f64()
+            let right_f = right.to_f64()
+            let right_sum = centered_sum - left_sum
+            let right_sq = centered_sq - left_sq
+            let error = left_sq - left_sum * left_sum / left_f
+                + right_sq - right_sum * right_sum / right_f
+            if error < best_error {
+                best_error = error
+                best_feature = feature
+                best_threshold = threshold_between(observation.value, next.value)
+                found = true
+            }
+        }
+    }
+
+    if !found {
+        return regression_leaf(mut tree, mean)
+    }
+
+    let left_indices: Vec<u64> = Vec.with_capacity(samples)
+    let right_indices: Vec<u64> = Vec.with_capacity(samples)
+    for row in indices {
+        let value = features[row * columns + best_feature]
+        if value <= best_threshold {
+            left_indices.push(row)
+        } else {
+            right_indices.push(row)
+        }
+    }
+    let left_sorted: Vec<u64> = Vec.with_capacity(samples)
+    let right_sorted: Vec<u64> = Vec.with_capacity(samples)
+    for row in sorted_indices {
+        let value = features[row * columns + best_feature]
+        if value <= best_threshold {
+            left_sorted.push(row)
+        } else {
+            right_sorted.push(row)
+        }
+    }
+
+    let node_id = tree.nodes.len()
+    tree.nodes.push(leaf_node(0))
+    let left_id = build_regressor_node(
+        features,
+        targets,
+        columns,
+        left_indices,
+        left_sorted,
+        depth + 1,
+        config,
+        mut observations,
+        mut feature_order,
+        mut rng,
+        mut tree,
+    )
+    let right_id = build_regressor_node(
+        features,
+        targets,
+        columns,
+        right_indices,
+        right_sorted,
+        depth + 1,
+        config,
+        mut observations,
+        mut feature_order,
+        mut rng,
+        mut tree,
+    )
+    tree.nodes[node_id] = internal_node(best_feature, best_threshold, left_id, right_id)
+    node_id
+}
+
+priv fn validate_regression_data(
+    data: RegressionData,
+    config: Config,
+) -> () fails { Error } {
+    validate_features(data.features.view_of(), data.rows, data.columns)?
+    validate_config(config, data.columns)?
+    if data.targets.len() != data.rows {
+        fail Error.ShapeMismatch
+    }
+    for target in data.targets {
+        if !target.is_finite() {
+            fail Error.NonFinite
+        }
+    }
+}
+
+priv fn fit_regressor_tree(
+    features: [f64],
+    targets: [f64],
+    columns: u64,
+    rows: u64,
+    config: Config,
+    tree_index: u64,
+) -> FittedTree {
+    let rng = std.rand.seeded(config.seed + tree_index)
+    let (indices, in_bag) = draw_bag(rows, config, mut rng)
+    let sorted_indices = indices.clone()
+    sorted_indices.sort_unstable()
+    let tree = Tree {
+        nodes: Vec.new(),
+        values: Vec.new(),
+    }
+    let max_samples = bootstrap_sample_count(rows, config)
+    let observations: Vec<Observation> = Vec.with_capacity(max_samples)
+    let feature_order: Vec<u64> = Vec.with_capacity(columns)
+    let _root = build_regressor_node(
+        features,
+        targets,
+        columns,
+        indices,
+        sorted_indices,
+        0,
+        config,
+        mut observations,
+        mut feature_order,
+        mut rng,
+        mut tree,
+    )
+    FittedTree { tree, in_bag }
+}
+
+/// Fit a squared-error regression forest.
+pub fn fit_regressor(
+    data: RegressionData,
+    config: Config,
+) -> Regressor fails { Error } {
+    validate_regression_data(data, config)?
+
+    let rng = std.rand.seeded(config.seed)
+    let trees: Vec<Tree> = Vec.with_capacity(config.trees)
+    let bags: Vec<Vec<u8>> = Vec.with_capacity(config.trees)
+    let max_samples = bootstrap_sample_count(data.rows, config)
+    let observations: Vec<Observation> = Vec.with_capacity(max_samples)
+    let feature_order: Vec<u64> = Vec.with_capacity(data.columns)
+    for _ in 0..config.trees {
+        let (indices, in_bag) = draw_bag(data.rows, config, mut rng)
+        let sorted_indices = indices.clone()
+        sorted_indices.sort_unstable()
+        let tree = Tree {
+            nodes: Vec.new(),
+            values: Vec.new(),
+        }
+        let _root = build_regressor_node(
+            data.features.view_of(),
+            data.targets.view_of(),
+            data.columns,
+            indices,
+            sorted_indices,
+            0,
+            config,
+            mut observations,
+            mut feature_order,
+            mut rng,
+            mut tree,
+        )
+        trees.push(tree)
+        bags.push(in_bag)
+    }
+    Regressor {
+        trees,
+        features: data.columns,
+        in_bag: bags,
+    }
+}
+
+/// Fit a squared-error regression forest using all workers provided by `std.tasks.Tasks`.
+/// Each tree gets a deterministic seed derived from `config.seed` and its index.
+pub fn fit_regressor_parallel(
+    data: RegressionData,
+    config: Config,
+) -> Regressor needs { std.tasks.Tasks } fails { Error } {
+    validate_regression_data(data, config)?
+    let features = data.features.view_of()
+    let targets = data.targets.view_of()
+    let columns = data.columns
+    let rows = data.rows
+    let tree_indices: Vec<u64> = [index for index in 0..config.trees]
+    let fitted = std.tasks.par_map(tree_indices, { (tree_index: u64) -> FittedTree =>
+        fit_regressor_tree(features, targets, columns, rows, config, tree_index)
+    })
+    let trees: Vec<Tree> = Vec.with_capacity(config.trees)
+    let bags: Vec<Vec<u8>> = Vec.with_capacity(config.trees)
+    for item in move fitted {
+        trees.push(item.tree)
+        bags.push(item.in_bag)
+    }
+    Regressor {
+        trees,
+        features: columns,
+        in_bag: bags,
+    }
+}
+
+priv fn leaf_for(tree: Tree, features: [f64], row: u64, columns: u64) -> u64 {
+    let base = row * columns
+    loop (node_id: u64 = 0) {
+        let node = tree.nodes[node_id]
+        if node.leaf {
+            break node.value_offset
+        }
+        if features[base + node.feature] <= node.threshold {
+            continue(node.left)
+        }
+        continue(node.right)
+    }
+}
+
+priv fn validate_prediction_rows(features: [f64], rows: u64, columns: u64) -> () fails { Error } {
+    validate_features(features, rows, columns)?
+}
+
+pub fn Classifier.predict_proba(
+    model: Classifier,
+    features: [f64],
+    rows: u64,
+) -> Vec<f64> fails { Error } {
+    validate_prediction_rows(features, rows, model.features)?
+    let n_classes = model.n_classes
+    let size = rows * n_classes
+    let output: Vec<f64> = Vec.filled(size, 0.0)
+    for row in 0..rows {
+        let base = row * n_classes
+        for tree in model.trees {
+            let offset = leaf_for(tree, features, row, model.features)
+            for class_index in 0..n_classes {
+                output[base + class_index] = output[base + class_index]
+                    + tree.values[offset + class_index]
+            }
+        }
+        let trees_f = model.trees.len().to_f64()
+        for class_index in 0..n_classes {
+            output[base + class_index] = output[base + class_index] / trees_f
+        }
+    }
+    output
+}
+
+priv fn predict_proba_chunk(
+    trees: [Tree],
+    features: [f64],
+    rows: u64,
+    columns: u64,
+    n_classes: u64,
+    trees_f: f64,
+    chunk_index: u64,
+    chunk_size: u64,
+) -> Vec<f64> {
+    let start = chunk_index * chunk_size
+    let end = if start + chunk_size > rows { rows } else { start + chunk_size }
+    let count = end - start
+    let local: Vec<f64> = Vec.filled(count * n_classes, 0.0)
+    for local_row in 0..count {
+        let row = start + local_row
+        let base = local_row * n_classes
+        for tree in trees {
+            let offset = leaf_for(tree, features, row, columns)
+            for class_index in 0..n_classes {
+                local[base + class_index] = local[base + class_index]
+                    + tree.values[offset + class_index]
+            }
+        }
+        for class_index in 0..n_classes {
+            local[base + class_index] = local[base + class_index] / trees_f
+        }
+    }
+    local
+}
+
+/// Parallel `predict_proba` over row chunks using `std.tasks.Tasks`.
+pub fn Classifier.predict_proba_parallel(
+    model: Classifier,
+    features: [f64],
+    rows: u64,
+) -> Vec<f64> needs { std.tasks.Tasks } fails { Error } {
+    validate_prediction_rows(features, rows, model.features)?
+    let n_classes = model.n_classes
+    let columns = model.features
+    let trees = model.trees.view_of()
+    let trees_f = trees.len().to_f64()
+    let chunk_size: u64 = 1024
+    let chunk_count = (rows + chunk_size - 1) / chunk_size
+    let chunk_indices: Vec<u64> = [index for index in 0..chunk_count]
+    let chunks = std.tasks.par_map(chunk_indices, { (chunk_index: u64) -> Vec<f64> =>
+        predict_proba_chunk(
+            trees,
+            features,
+            rows,
+            columns,
+            n_classes,
+            trees_f,
+            chunk_index,
+            chunk_size,
+        )
+    })
+    let output: Vec<f64> = Vec.with_capacity(rows * n_classes)
+    for chunk in move chunks {
+        for value in move chunk {
+            output.push(value)
+        }
+    }
+    output
+}
+
+pub fn Classifier.predict(
+    model: Classifier,
+    features: [f64],
+    rows: u64,
+) -> Vec<u64> fails { Error } {
+    let probabilities = model.predict_proba(features, rows)?
+    let n_classes = model.n_classes
+    let predictions: Vec<u64> = Vec.with_capacity(rows)
+    for row in 0..rows {
+        let base = row * n_classes
+        let winner: u64 = 0
+        let best = probabilities[base]
+        for class_index in 1..n_classes {
+            let value = probabilities[base + class_index]
+            if value > best {
+                best = value
+                winner = class_index
+            }
+        }
+        predictions.push(winner)
+    }
+    predictions
+}
+
+pub fn Classifier.predict_parallel(
+    model: Classifier,
+    features: [f64],
+    rows: u64,
+) -> Vec<u64> needs { std.tasks.Tasks } fails { Error } {
+    let probabilities = model.predict_proba_parallel(features, rows)?
+    let n_classes = model.n_classes
+    let predictions: Vec<u64> = Vec.with_capacity(rows)
+    for row in 0..rows {
+        let base = row * n_classes
+        let winner: u64 = 0
+        let best = probabilities[base]
+        for class_index in 1..n_classes {
+            let value = probabilities[base + class_index]
+            if value > best {
+                best = value
+                winner = class_index
+            }
+        }
+        predictions.push(winner)
+    }
+    predictions
+}
+
+/// Mean of the leaves reached by each row, in row-major order.
+pub fn Regressor.predict_values(
+    model: Regressor,
+    features: [f64],
+    rows: u64,
+) -> Vec<f64> fails { Error } {
+    validate_prediction_rows(features, rows, model.features)?
+    let output = Vec.with_capacity(rows)
+    let trees_f = model.trees.len().to_f64()
+    for row in 0..rows {
+        let sum: f64 = 0.0
+        for tree in model.trees {
+            let offset = leaf_for(tree, features, row, model.features)
+            sum = sum + tree.values[offset]
+        }
+        output.push(sum / trees_f)
+    }
+    output
+}
+
+priv fn predict_values_chunk(
+    trees: [Tree],
+    features: [f64],
+    rows: u64,
+    columns: u64,
+    trees_f: f64,
+    chunk_index: u64,
+    chunk_size: u64,
+) -> Vec<f64> {
+    let start = chunk_index * chunk_size
+    let end = if start + chunk_size > rows { rows } else { start + chunk_size }
+    let count = end - start
+    let local: Vec<f64> = Vec.with_capacity(count)
+    for local_row in 0..count {
+        let row = start + local_row
+        let sum: f64 = 0.0
+        for tree in trees {
+            let offset = leaf_for(tree, features, row, columns)
+            sum = sum + tree.values[offset]
+        }
+        local.push(sum / trees_f)
+    }
+    local
+}
+
+/// Parallel `predict_values` over row chunks using `std.tasks.Tasks`.
+pub fn Regressor.predict_values_parallel(
+    model: Regressor,
+    features: [f64],
+    rows: u64,
+) -> Vec<f64> needs { std.tasks.Tasks } fails { Error } {
+    validate_prediction_rows(features, rows, model.features)?
+    let columns = model.features
+    let trees = model.trees.view_of()
+    let trees_f = trees.len().to_f64()
+    let chunk_size: u64 = 1024
+    let chunk_count = (rows + chunk_size - 1) / chunk_size
+    let chunk_indices: Vec<u64> = [index for index in 0..chunk_count]
+    let chunks = std.tasks.par_map(chunk_indices, { (chunk_index: u64) -> Vec<f64> =>
+        predict_values_chunk(
+            trees,
+            features,
+            rows,
+            columns,
+            trees_f,
+            chunk_index,
+            chunk_size,
+        )
+    })
+    let output: Vec<f64> = Vec.with_capacity(rows)
+    for chunk in move chunks {
+        for value in move chunk {
+            output.push(value)
+        }
+    }
+    output
+}
+
+pub fn Regressor.predict(
+    model: Regressor,
+    features: [f64],
+    rows: u64,
+) -> Vec<f64> fails { Error } {
+    model.predict_values(features, rows)?
+}
+
+pub fn Regressor.predict_parallel(
+    model: Regressor,
+    features: [f64],
+    rows: u64,
+) -> Vec<f64> needs { std.tasks.Tasks } fails { Error } {
+    model.predict_values_parallel(features, rows)?
+}
+
+/// Out-of-bag per-class probabilities. A row's `counts` entry is the number
+/// of trees that did not see it during training; zero means no OOB estimate.
+pub fn Classifier.oob_proba(
+    model: Classifier,
+    features: [f64],
+    rows: u64,
+) -> OobPredictions fails { Error } {
+    validate_prediction_rows(features, rows, model.features)?
+    let n_classes = model.n_classes
+    let sums: Vec<f64> = Vec.filled(rows * n_classes, 0.0)
+    let counts: Vec<u64> = Vec.filled(rows, 0u64)
+    for tree_index in 0..model.trees.len() {
+        let tree = model.trees[tree_index]
+        let bag = model.in_bag[tree_index]
+        for row in 0..rows {
+            if bag[row] != 0 {
+                continue
+            }
+            let offset = leaf_for(tree, features, row, model.features)
+            let base = row * n_classes
+            for class_index in 0..n_classes {
+                sums[base + class_index] = sums[base + class_index]
+                    + tree.values[offset + class_index]
+            }
+            counts[row] = counts[row] + 1
+        }
+    }
+    for row in 0..rows {
+        if counts[row] == 0 {
+            continue
+        }
+        let base = row * n_classes
+        let count_f = counts[row].to_f64()
+        for class_index in 0..n_classes {
+            sums[base + class_index] = sums[base + class_index] / count_f
+        }
+    }
+    OobPredictions {
+        values: sums,
+        counts,
+    }
+}
+
+/// Out-of-bag regression predictions. A row's `counts` entry is the number
+/// of trees that did not see it during training; zero means no OOB estimate.
+pub fn Regressor.oob_predictions(
+    model: Regressor,
+    features: [f64],
+    rows: u64,
+) -> OobPredictions fails { Error } {
+    validate_prediction_rows(features, rows, model.features)?
+    let sums: Vec<f64> = Vec.filled(rows, 0.0)
+    let counts: Vec<u64> = Vec.filled(rows, 0u64)
+    for tree_index in 0..model.trees.len() {
+        let tree = model.trees[tree_index]
+        let bag = model.in_bag[tree_index]
+        for row in 0..rows {
+            if bag[row] != 0 {
+                continue
+            }
+            let offset = leaf_for(tree, features, row, model.features)
+            sums[row] = sums[row] + tree.values[offset]
+            counts[row] = counts[row] + 1
+        }
+    }
+    for row in 0..rows {
+        if counts[row] == 0 {
+            continue
+        }
+        sums[row] = sums[row] / counts[row].to_f64()
+    }
+    OobPredictions {
+        values: sums,
+        counts,
+    }
+}

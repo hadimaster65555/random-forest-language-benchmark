@@ -1,0 +1,556 @@
+namespace blood_forest
+
+priv fn synthetic_features(rows: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(rows * 3)
+    for row in 0..rows {
+        out.push(((row * 7) % 19).to_f64())
+        out.push(((row * 11) % 23).to_f64())
+        out.push(((row * 5) % 13).to_f64())
+    }
+    out
+}
+
+priv fn synthetic_features2(rows: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(rows * 2)
+    for row in 0..rows {
+        out.push(((row * 13) % 31).to_f64())
+        out.push(((row * 17) % 37).to_f64())
+    }
+    out
+}
+
+priv fn synthetic_labels(rows: u64) -> Vec<u64> {
+    [((i * 3 + i / 4) % 3) for i in 0..rows]
+}
+
+priv fn near(actual: f64, expected: f64) -> bool {
+    std.f64.abs(actual - expected) <= 1e-12
+}
+
+priv fn test_config() -> Config {
+    Config {
+        trees: 1,
+        max_features: 0,
+        max_depth: 0,
+        min_samples_split: 2,
+        min_samples_leaf: 1,
+        bootstrap: false,
+        sample_fraction: 1.0,
+        seed: 42,
+    }
+}
+
+priv fn class_data(
+    features: [f64],
+    labels: [u64],
+    rows: u64,
+    columns: u64,
+) -> ClassifierData {
+    ClassifierData { features: features.to_vec(), labels: labels.to_vec(), rows, columns }
+}
+
+priv fn regression_data(
+    features: [f64],
+    targets: [f64],
+    rows: u64,
+    columns: u64,
+) -> RegressionData {
+    RegressionData { features: features.to_vec(), targets: targets.to_vec(), rows, columns }
+}
+
+priv fn class_error(
+    data: ClassifierData,
+    n_classes: u64,
+    config: Config,
+) -> Option<Error> {
+    let _model = fit_classifier(data, n_classes, config) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn regression_error(data: RegressionData, config: Config) -> Option<Error> {
+    let _model = fit_regressor(data, config) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn regressor_predict_error(
+    model: Regressor,
+    features: [f64],
+    rows: u64,
+) -> Option<Error> {
+    let _output = model.predict(features, rows) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn classifier_predict_error(
+    model: Classifier,
+    features: [f64],
+    rows: u64,
+) -> Option<Error> {
+    let _output = model.predict(features, rows) catch { e => return .Some(e) }
+    .None
+}
+
+test "feature count helpers match library conventions" {
+    assert sqrt_features(0) == 0
+    assert sqrt_features(1) == 1
+    assert sqrt_features(2) == 1
+    assert sqrt_features(9) == 3
+    assert sqrt_features(13) == 3
+    assert sqrt_features(16) == 4
+    assert log2_features(0) == 0
+    assert log2_features(1) == 1
+    assert log2_features(7) == 2
+    assert log2_features(8) == 3
+    assert log2_features(9) == 3
+    assert log2_features(16) == 4
+}
+
+test "one split classifies a one-dimensional threshold" {
+    let data = class_data(
+        [0.0, 0.1, 0.8, 1.0],
+        [0, 0, 1, 1],
+        4,
+        1,
+    )
+    let config = Config { trees: 1, max_features: 1, seed: 7, ..test_config() }
+    let model = fit_classifier(data, 2, config)?
+
+    assert model.trees.len() == 1
+    assert model.trees[0].nodes.len() == 3
+    let root = model.trees[0].nodes[0]
+    assert !root.leaf
+    assert root.feature == 0
+    assert root.threshold > 0.1 && root.threshold < 0.8
+
+    let query: [f64; 4] = [0.05, 0.2, 0.7, 0.95]
+    let predictions = model.predict(query, 4)?
+    assert predictions == [0, 0, 1, 1]
+
+    let probabilities = model.predict_proba(query, 4)?
+    assert near(probabilities[0], 1.0)
+    assert near(probabilities[1], 0.0)
+    assert near(probabilities[2], 1.0)
+    assert near(probabilities[3], 0.0)
+    assert near(probabilities[4], 0.0)
+    assert near(probabilities[5], 1.0)
+    assert near(probabilities[6], 0.0)
+    assert near(probabilities[7], 1.0)
+}
+
+test "multiclass tree removes splits with duplicate feature values deterministically" {
+    let features: [f64; 12] = [
+        0.0, 0.0,
+        0.1, 0.1,
+        1.0, 0.0,
+        0.9, 0.1,
+        0.0, 1.0,
+        0.1, 0.9,
+    ]
+    let labels: [u64; 6] = [0, 0, 1, 1, 2, 2]
+    let data = class_data(features, labels, 6, 2)
+    let config = Config { trees: 1, max_features: 2, seed: 19, ..test_config() }
+    let model = fit_classifier(data, 3, config)?
+
+    let predictions = model.predict(features, 6)?
+    assert predictions == [0, 0, 1, 1, 2, 2]
+    let probabilities = model.predict_proba(features, 6)?
+    assert probabilities.len() == 18
+    for row in 0..6 {
+        let total = probabilities[row * 3]
+            + probabilities[row * 3 + 1]
+            + probabilities[row * 3 + 2]
+        assert near(total, 1.0)
+    }
+
+    let swapped = vec_swapped(features, 6, 2)
+    let swapped_model = fit_classifier(class_data(swapped, labels, 6, 2), 3, config)?
+    let swapped_predictions = swapped_model.predict(vec_swapped(features, 6, 2), 6)?
+    assert swapped_predictions == predictions
+}
+
+priv fn vec_swapped(features: [f64], rows: u64, columns: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(features.len())
+    for row in 0..rows {
+        for column in 0..columns {
+            out.push(features[row * columns + (columns - 1 - column)])
+        }
+    }
+    out
+}
+
+test "max depth and leaf constraints stop growth" {
+    let data = class_data(
+        [0.0, 1.0, 2.0, 3.0],
+        [0, 0, 1, 1],
+        4,
+        1,
+    )
+    let stump = fit_classifier(
+        class_data(
+            [0.0, 1.0, 2.0, 3.0],
+            [0, 0, 1, 1],
+            4,
+            1,
+        ),
+        2,
+        Config { max_depth: 1, max_features: 1, ..test_config() },
+    )?
+    assert stump.trees[0].nodes.len() == 3
+
+    let no_leaf_room = fit_classifier(
+        data,
+        2,
+        Config { min_samples_leaf: 3, max_features: 1, ..test_config() },
+    )?
+    assert no_leaf_room.trees[0].nodes.len() == 1
+    let proba = no_leaf_room.predict_proba([1.5], 1)?
+    assert near(proba[0], 0.5) && near(proba[1], 0.5)
+    assert no_leaf_room.predict([1.5], 1)? == [0]
+
+    let too_few = fit_classifier(
+        class_data(
+            [0.0, 1.0, 2.0, 3.0],
+            [0, 0, 1, 1],
+            4,
+            1,
+        ),
+        2,
+        Config { min_samples_split: 5, max_features: 1, ..test_config() },
+    )?
+    assert too_few.trees[0].nodes.len() == 1
+}
+
+test "constant features and constant targets become a leaf" {
+    let class_model = fit_classifier(
+        class_data(
+            [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            [0, 1, 1, 0, 1, 1],
+            6,
+            1,
+        ),
+        2,
+        Config { max_features: 1, ..test_config() },
+    )?
+    assert class_model.trees[0].nodes.len() == 1
+    let probabilities = class_model.predict_proba([1.0, 99.0], 2)?
+    for row in 0..2 {
+        assert near(probabilities[row * 2], 1.0 / 3.0)
+        assert near(probabilities[row * 2 + 1], 2.0 / 3.0)
+    }
+    assert class_model.predict([1.0, 2.0], 2)? == [1, 1]
+
+    let regression_model = fit_regressor(
+        regression_data(
+            [2.0, 2.0, 2.0],
+            [5.0, 5.0, 5.0],
+            3,
+            1,
+        ),
+        Config { max_features: 1, ..test_config() },
+    )?
+    assert regression_model.trees[0].nodes.len() == 1
+    let prediction = regression_model.predict([100.0], 1)?
+    assert near(prediction[0], 5.0)
+}
+
+test "regression chooses the lowest squared-error mid split" {
+    let data = regression_data(
+        [0.0, 1.0, 2.0, 3.0],
+        [0.0, 2.0, 4.0, 6.0],
+        4,
+        1,
+    )
+    let config = Config { max_depth: 1, max_features: 1, ..test_config() }
+    let model = fit_regressor(data, config)?
+
+    let tree = model.trees[0]
+    assert tree.nodes.len() == 3
+    let root = tree.nodes[0]
+    assert !root.leaf
+    assert near(root.threshold, 1.5)
+    let left = tree.nodes[root.left]
+    let right = tree.nodes[root.right]
+    assert left.leaf && right.leaf
+    assert near(tree.values[left.value_offset], 1.0)
+    assert near(tree.values[right.value_offset], 5.0)
+
+    let predictions = model.predict_values([0.0, 1.0, 1.5, 1.75, 2.0, 3.0], 6)?
+    assert near(predictions[0], 1.0)
+    assert near(predictions[1], 1.0)
+    assert near(predictions[2], 1.0)
+    assert near(predictions[3], 5.0)
+    assert near(predictions[4], 5.0)
+    assert near(predictions[5], 5.0)
+}
+
+test "an unrestricted tree reproduces distinct regression rows" {
+    let features: [f64; 12] = [
+        -3.0, 0.0,
+        -2.0, 1.0,
+        -1.0, 0.0,
+        3.0, 1.0,
+        2.0, 0.0,
+        1.0, 1.0,
+    ]
+    let targets: [f64; 6] = [-6.0, -5.0, -2.0, 5.0, 4.0, 1.0]
+    let config = Config { trees: 1, max_features: 2, seed: 3, ..test_config() }
+    let model = fit_regressor(regression_data(features, targets, 6, 2), config)?
+    let predictions = model.predict(features, 6)?
+    for row in 0..6 {
+        assert near(predictions[row], targets[row])
+    }
+
+    let again = fit_regressor(
+        regression_data(
+            [
+                -3.0, 0.0,
+                -2.0, 1.0,
+                -1.0, 0.0,
+                3.0, 1.0,
+                2.0, 0.0,
+                1.0, 1.0,
+            ],
+            [-6.0, -5.0, -2.0, 5.0, 4.0, 1.0],
+            6,
+            2,
+        ),
+        config,
+    )?
+    let second = again.predict(features, 6)?
+    assert predictions == second
+}
+
+test "forest probabilities are bounded and reproducible for a seed" {
+    let rows = 24
+    let features = synthetic_features(rows)
+    let labels = synthetic_labels(rows)
+    let config = Config {
+        trees: 12,
+        max_features: 2,
+        min_samples_leaf: 1,
+        bootstrap: true,
+        seed: 314,
+        ..test_config()
+    }
+    let model = fit_classifier(class_data(features, labels, rows, 3), 3, config)?
+    assert model.trees.len() == 12
+    let probabilities = model.predict_proba(features, rows)?
+    for row in 0..rows {
+        let base = row * 3
+        let total = probabilities[base] + probabilities[base + 1] + probabilities[base + 2]
+        assert near(total, 1.0)
+        for class_index in 0..3 {
+            let probability = probabilities[base + class_index]
+            assert probability >= 0.0 && probability <= 1.0
+        }
+    }
+
+    let features_again = synthetic_features(rows)
+    let labels_again = synthetic_labels(rows)
+    let again = fit_classifier(class_data(features_again, labels_again, rows, 3), 3, config)?
+    let probabilities_again = again.predict_proba(features, rows)?
+    assert probabilities == probabilities_again
+    assert model.predict(features, rows)? == again.predict(features, rows)?
+
+    let different = fit_classifier(
+        class_data(synthetic_features(rows), synthetic_labels(rows), rows, 3),
+        3,
+        Config { seed: 315, ..config },
+    )?
+    let same_tree = model.trees[0].nodes.len() == different.trees[0].nodes.len()
+        && model.trees[0].nodes[0].threshold == different.trees[0].nodes[0].threshold
+        && model.trees[0].values == different.trees[0].values
+    assert !same_tree
+}
+
+test "bootstrap trees and out-of-bag estimates have bookkeeping" {
+    let rows = 30
+    let features = synthetic_features2(rows)
+    let labels = [(i % 2) for i in 0..rows]
+    let config = Config {
+        trees: 20,
+        max_features: 1,
+        bootstrap: true,
+        seed: 8,
+        ..test_config()
+    }
+    let model = fit_classifier(class_data(features, labels, rows, 2), 2, config)?
+    let seen_missing = false
+    let total_oob = 0u64
+    for tree in 0..config.trees {
+        let bag = model.in_bag[tree]
+        assert bag.len() == rows
+        let unique = bag.count({ x => x != 0 })
+        if unique < rows {
+            seen_missing = true
+        }
+        total_oob = total_oob + (rows - unique)
+    }
+    assert seen_missing
+    assert total_oob > 0
+
+    let oob = model.oob_proba(features, rows)?
+    assert oob.counts.len() == rows
+    assert oob.values.len() == rows * 2
+    let estimated = 0u64
+    for row in 0..rows {
+        assert oob.counts[row] <= config.trees
+        if oob.counts[row] > 0 {
+            estimated = estimated + 1
+            let total = oob.values[row * 2] + oob.values[row * 2 + 1]
+            assert near(total, 1.0)
+        }
+    }
+    assert estimated > 0
+
+    let regression = fit_regressor(
+        regression_data(features, [i.to_f64() for i in 0..rows], rows, 2),
+        config,
+    )?
+    let regression_oob = regression.oob_predictions(features, rows)?
+    assert regression_oob.counts.len() == rows
+    assert regression_oob.values.len() == rows
+    let estimated_regression = 0u64
+    for row in 0..rows {
+        if regression_oob.counts[row] > 0 {
+            estimated_regression = estimated_regression + 1
+            assert regression_oob.values[row].is_finite()
+        }
+    }
+    assert estimated_regression > 0
+}
+
+test "sample fractions reduce the bootstrap draw" {
+    let rows: u64 = 20
+    let ordered: Vec<f64> = [i.to_f64() for i in 0..rows]
+    let alternating: Vec<u64> = [(i % 2) for i in 0..rows]
+    let data = class_data(ordered, alternating, rows, 1)
+    let config = Config {
+        trees: 4,
+        max_features: 1,
+        bootstrap: true,
+        sample_fraction: 0.5,
+        seed: 55,
+        ..test_config()
+    }
+    let model = fit_classifier(data, 2, config)?
+    for tree in 0..config.trees {
+        let bag = model.in_bag[tree]
+        let unique = bag.count({ x => x != 0 })
+        assert unique >= 1 && unique <= 10
+    }
+    let no_bootstrap = fit_classifier(
+        class_data(ordered, alternating, rows, 1),
+        2,
+        Config { bootstrap: false, ..config },
+    )?
+    for tree in 0..config.trees {
+        let bag = no_bootstrap.in_bag[tree]
+        assert bag.count({ x => x != 0 }) == rows
+    }
+    let oob = no_bootstrap.oob_proba(ordered, rows)?
+    for count in oob.counts {
+        assert count == 0
+    }
+}
+
+test "invalid options and data report typed errors" {
+    let data = class_data([0.0, 1.0], [0, 1], 2, 1)
+    let base = test_config()
+    let no_values: [f64; 0] = []
+    let no_labels: [u64; 0] = []
+    let one_class: [u64; 1] = [0]
+    assert class_error(class_data(no_values, no_labels, 0, 1), 2, base) == .Some(Error.EmptyData)
+    assert class_error(class_data(no_values, no_labels, 0, 0), 2, base) == .Some(Error.EmptyData)
+    assert class_error(class_data(no_values, one_class, 1, 0), 2, base) == .Some(Error.NoFeatures)
+    assert class_error(class_data([0.0], [0, 1], 2, 1), 2, base) == .Some(Error.ShapeMismatch)
+    assert class_error(class_data([0.0, std.f64.NAN], [0, 1], 2, 1), 2, base) == .Some(Error.NonFinite)
+    assert class_error(class_data([0.0, std.f64.INFINITY], [0, 1], 2, 1), 2, base) == .Some(Error.NonFinite)
+    assert class_error(class_data([0.0, 1.0], [0, 1], 2, 1), 1, base) == .Some(Error.InvalidClassCount)
+    assert class_error(class_data([0.0, 1.0], [0, 2], 2, 1), 2, base) == .Some(Error.InvalidLabel)
+    assert class_error(class_data([0.0, 1.0], [0, 0], 2, 1), 2, base) == .Some(Error.MissingClass)
+    assert class_error(class_data([0.0, 1.0], [0], 2, 1), 2, base) == .Some(Error.ShapeMismatch)
+    assert class_error(data, 2, Config { trees: 0, ..base }) == .Some(Error.InvalidTrees)
+    assert class_error(data, 2, Config { max_features: 2, ..base }) == .Some(Error.InvalidMaxFeatures)
+    assert class_error(data, 2, Config { min_samples_leaf: 0, ..base }) == .Some(Error.InvalidMinLeaf)
+    assert class_error(data, 2, Config { min_samples_split: 1, ..base }) == .Some(Error.InvalidMinSamplesSplit)
+    assert class_error(data, 2, Config { sample_fraction: 0.0, ..base }) == .Some(Error.InvalidSampleFraction)
+    assert class_error(data, 2, Config { sample_fraction: 1.1, ..base }) == .Some(Error.InvalidSampleFraction)
+    assert class_error(data, 2, Config { sample_fraction: std.f64.NAN, ..base }) == .Some(Error.InvalidSampleFraction)
+
+    let regression = regression_data([0.0, 1.0], [0.0, 1.0], 2, 1)
+    assert regression_error(regression_data([0.0, 1.0], [0.0], 2, 1), base) == .Some(Error.ShapeMismatch)
+    assert regression_error(regression_data([0.0, 1.0], [0.0, std.f64.NAN], 2, 1), base) == .Some(Error.NonFinite)
+    assert regression_error(regression, Config { trees: 0, ..base }) == .Some(Error.InvalidTrees)
+}
+
+test "prediction validates row shape and feature finiteness" {
+    let model = fit_regressor(
+        regression_data([0.0, 1.0], [0.0, 1.0], 2, 1),
+        Config { max_features: 1, ..test_config() },
+    )?
+    assert regressor_predict_error(model, [0.0, 1.0, 2.0], 2) == .Some(Error.ShapeMismatch)
+    assert regressor_predict_error(model, [0.0], 2) == .Some(Error.ShapeMismatch)
+    assert regressor_predict_error(model, [0.0, std.f64.NAN], 2) == .Some(Error.NonFinite)
+    let empty_features: Vec<f64> = Vec.new()
+    assert regressor_predict_error(model, empty_features, 0) == .Some(Error.EmptyData)
+}
+
+
+
+
+test "parallel forests are reproducible and well formed" {
+    provide { std.tasks.PoolTasks } {
+        let rows = 24
+        let features = synthetic_features(rows)
+        let labels = synthetic_labels(rows)
+        let config = Config {
+            trees: 12,
+            max_features: 2,
+            min_samples_leaf: 1,
+            bootstrap: true,
+            seed: 314,
+            ..test_config()
+        }
+        let model = fit_classifier_parallel(
+            class_data(features, labels, rows, 3),
+            3,
+            config,
+        )?
+        assert model.trees.len() == 12
+        let probabilities = model.predict_proba_parallel(features, rows)?
+        for row in 0..rows {
+            let base = row * 3
+            let total = probabilities[base] + probabilities[base + 1] + probabilities[base + 2]
+            assert near(total, 1.0)
+        }
+        let again = fit_classifier_parallel(
+            class_data(synthetic_features(rows), synthetic_labels(rows), rows, 3),
+            3,
+            config,
+        )?
+        assert probabilities == again.predict_proba_parallel(features, rows)?
+        assert model.predict_parallel(features, rows)? == again.predict_parallel(features, rows)?
+
+        let regression = fit_regressor_parallel(
+            regression_data(features, [i.to_f64() for i in 0..rows], rows, 3),
+            config,
+        )?
+        assert regression.trees.len() == 12
+        let predictions = regression.predict_parallel(features, rows)?
+        assert predictions.len() == rows
+        for value in predictions {
+            assert value.is_finite()
+        }
+        let regression_again = fit_regressor_parallel(
+            regression_data(
+                synthetic_features(rows),
+                [i.to_f64() for i in 0..rows],
+                rows,
+                3,
+            ),
+            config,
+        )?
+        assert predictions == regression_again.predict_parallel(features, rows)?
+    }
+}

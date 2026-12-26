@@ -1,0 +1,543 @@
+namespace blood_forest.cli
+
+// Native benchmark runner for the Blood random forest library.
+//
+// Input files are headerless tab-separated numbers. Training rows are
+// `feature_1 ... feature_p target`; test rows are `feature_1 ... feature_p`.
+// Timing excludes reading and parsing the data, and includes only the library
+// fit or prediction call. JSON arrays use the standard library's shortest
+// round-trip float encoding.
+
+@derive(Show, Eq, Copy)
+pub enum Failure {
+    Usage,
+    Io,
+    Data,
+    Fit,
+}
+
+priv fn parse_u64_arg(text: str) -> u64 fails { Failure } {
+    std.num.parse_u64(text) catch { _ => fail Failure.Usage }
+}
+
+priv fn parse_f64_arg(text: str) -> f64 fails { Failure } {
+    let value = std.num.parse_f64(text) catch { _ => fail Failure.Usage }
+    if !value.is_finite() {
+        fail Failure.Usage
+    }
+    value
+}
+
+priv fn parse_feature_rule(text: str, columns: u64) -> u64 fails { Failure } {
+    if text == "sqrt" {
+        return blood_forest.sqrt_features(columns)
+    }
+    if text == "log2" {
+        return blood_forest.log2_features(columns)
+    }
+    parse_u64_arg(text)?
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(path) catch { _ => fail Failure.Io }
+}
+
+priv fn write_text(path: str, text: str) -> () needs { std.sys.Fs } fails { Failure } {
+    std.sys.write_text(path, text) catch { _ => fail Failure.Io }
+}
+
+priv fn parse_tsv(text: str) -> Vec<Vec<f64>> fails { Failure } {
+    let rows: Vec<Vec<f64>> = Vec.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let fields = trimmed.split("\t")
+        let row: Vec<f64> = Vec.with_capacity(fields.len())
+        for field in fields {
+            let value = std.num.parse_f64(field.trim()) catch { _ => fail Failure.Data }
+            if !value.is_finite() {
+                fail Failure.Data
+            }
+            row.push(value)
+        }
+        rows.push(row)
+    }
+    if rows.is_empty() {
+        fail Failure.Data
+    }
+    rows
+}
+
+priv fn require_columns(rows: Vec<Vec<f64>>, expected: u64) -> () fails { Failure } {
+    for row in rows {
+        if row.len() != expected {
+            fail Failure.Data
+        }
+    }
+}
+
+priv fn write_report(
+    prefix: str,
+    train_ns: u64,
+    predict_ns: u64,
+    oob_ns: u64,
+    train_rows: u64,
+    test_rows: u64,
+    columns: u64,
+    trees: u64,
+) -> () needs { std.sys.Fs } fails { Failure } {
+    let report = "{\"train_ns\":${train_ns},\"predict_ns\":${predict_ns},\"oob_ns\":${oob_ns},\"train_rows\":${train_rows},\"test_rows\":${test_rows},\"features\":${columns},\"trees\":${trees}}\n"
+    write_text("${prefix}.timing.json", report)?
+}
+
+priv fn write_oob(
+    prefix: str,
+    values: Vec<f64>,
+    counts: Vec<u64>,
+) -> () needs { std.sys.Fs } fails { Failure } {
+    write_text("${prefix}.oob_values.json", std.json.encode(values))?
+    write_text("${prefix}.oob_counts.json", std.json.encode(counts))?
+}
+
+priv fn run_classification(
+    args: Vec<str>,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let train = parse_tsv(read_text(args[1])?)?
+    let evaluation = parse_tsv(read_text(args[2])?)?
+    let prefix = args[3]
+    let trees = parse_u64_arg(args[4])?
+    let max_depth = parse_u64_arg(args[6])?
+    let min_samples_leaf = parse_u64_arg(args[7])?
+    let min_samples_split = parse_u64_arg(args[8])?
+    let bootstrap = parse_u64_arg(args[9])?
+    let sample_fraction = parse_f64_arg(args[10])?
+    let seed = parse_u64_arg(args[11])?
+    let n_classes = parse_u64_arg(args[12])?
+    let threads = if args.len() == 14 { parse_u64_arg(args[13])? } else { 1 }
+    if bootstrap > 1 || threads == 0 {
+        fail Failure.Usage
+    }
+
+    let columns = train[0].len()
+    if columns < 2 {
+        fail Failure.Data
+    }
+    let features_count = columns - 1
+    let max_features = parse_feature_rule(args[5], features_count)?
+    require_columns(train, columns)?
+    require_columns(evaluation, features_count)?
+
+    let train_rows = train.len()
+    let test_rows = evaluation.len()
+    let train_features: Vec<f64> = Vec.with_capacity(train_rows * features_count)
+    let labels: Vec<u64> = Vec.with_capacity(train_rows)
+    for row in train {
+        for column in 0..features_count {
+            train_features.push(row[column])
+        }
+        let target = row[features_count]
+        if target < 0.0 || target != target.floor() {
+            fail Failure.Data
+        }
+        labels.push(target.to_u64())
+    }
+    let test_features: Vec<f64> = Vec.with_capacity(test_rows * features_count)
+    for row in evaluation {
+        for column in 0..features_count {
+            test_features.push(row[column])
+        }
+    }
+
+    let config = blood_forest.Config {
+        trees,
+        max_features,
+        max_depth,
+        min_samples_split,
+        min_samples_leaf,
+        bootstrap: bootstrap == 1,
+        sample_fraction,
+        seed,
+    }
+
+    let oob_features = train_features.clone()
+    let fit_timer = std.time.Timer.start()
+    let model = if threads > 1 {
+        blood_forest.fit_classifier_parallel(
+            blood_forest.ClassifierData {
+                features: train_features,
+                labels,
+                rows: train_rows,
+                columns: features_count,
+            },
+            n_classes,
+            config,
+        ) catch { _ => fail Failure.Fit }
+    } else {
+        blood_forest.fit_classifier(
+            blood_forest.ClassifierData {
+                features: train_features,
+                labels,
+                rows: train_rows,
+                columns: features_count,
+            },
+            n_classes,
+            config,
+        ) catch { _ => fail Failure.Fit }
+    }
+    let train_ns = fit_timer.elapsed_ns()
+
+    let predict_timer = std.time.Timer.start()
+    let probabilities = if threads > 1 && test_rows >= 4096 {
+        model.predict_proba_parallel(test_features, test_rows) catch { _ => fail Failure.Fit }
+    } else {
+        model.predict_proba(test_features, test_rows) catch { _ => fail Failure.Fit }
+    }
+    let predict_ns = predict_timer.elapsed_ns()
+
+    let predicted_labels = if threads > 1 && test_rows >= 4096 {
+        model.predict_parallel(test_features, test_rows) catch { _ => fail Failure.Fit }
+    } else {
+        model.predict(test_features, test_rows) catch { _ => fail Failure.Fit }
+    }
+    write_text("${prefix}.probabilities.json", std.json.encode(probabilities))?
+    write_text("${prefix}.labels.json", std.json.encode(predicted_labels))?
+    write_report(prefix, train_ns, predict_ns, 0, train_rows, test_rows, features_count, trees)?
+
+    let oob_timer = std.time.Timer.start()
+    let oob = model.oob_proba(oob_features, train_rows) catch { _ => fail Failure.Fit }
+    let oob_ns = oob_timer.elapsed_ns()
+    write_oob(prefix, oob.values, oob.counts)?
+    write_report(prefix, train_ns, predict_ns, oob_ns, train_rows, test_rows, features_count, trees)?
+}
+
+priv fn run_regression(
+    args: Vec<str>,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let train = parse_tsv(read_text(args[1])?)?
+    let evaluation = parse_tsv(read_text(args[2])?)?
+    let prefix = args[3]
+    let trees = parse_u64_arg(args[4])?
+    let max_depth = parse_u64_arg(args[6])?
+    let min_samples_leaf = parse_u64_arg(args[7])?
+    let min_samples_split = parse_u64_arg(args[8])?
+    let bootstrap = parse_u64_arg(args[9])?
+    let sample_fraction = parse_f64_arg(args[10])?
+    let seed = parse_u64_arg(args[11])?
+    let _n_classes = parse_u64_arg(args[12])?
+    let threads = if args.len() == 14 { parse_u64_arg(args[13])? } else { 1 }
+    if bootstrap > 1 || threads == 0 {
+        fail Failure.Usage
+    }
+
+    let columns = train[0].len()
+    if columns < 2 {
+        fail Failure.Data
+    }
+    let features_count = columns - 1
+    let max_features = parse_feature_rule(args[5], features_count)?
+    require_columns(train, columns)?
+    require_columns(evaluation, features_count)?
+
+    let train_rows = train.len()
+    let test_rows = evaluation.len()
+    let train_features: Vec<f64> = Vec.with_capacity(train_rows * features_count)
+    let targets: Vec<f64> = Vec.with_capacity(train_rows)
+    for row in train {
+        for column in 0..features_count {
+            train_features.push(row[column])
+        }
+        targets.push(row[features_count])
+    }
+    let test_features: Vec<f64> = Vec.with_capacity(test_rows * features_count)
+    for row in evaluation {
+        for column in 0..features_count {
+            test_features.push(row[column])
+        }
+    }
+
+    let config = blood_forest.Config {
+        trees,
+        max_features,
+        max_depth,
+        min_samples_split,
+        min_samples_leaf,
+        bootstrap: bootstrap == 1,
+        sample_fraction,
+        seed,
+    }
+
+    let oob_features = train_features.clone()
+    let fit_timer = std.time.Timer.start()
+    let model = if threads > 1 {
+        blood_forest.fit_regressor_parallel(
+            blood_forest.RegressionData {
+                features: train_features,
+                targets,
+                rows: train_rows,
+                columns: features_count,
+            },
+            config,
+        ) catch { _ => fail Failure.Fit }
+    } else {
+        blood_forest.fit_regressor(
+            blood_forest.RegressionData {
+                features: train_features,
+                targets,
+                rows: train_rows,
+                columns: features_count,
+            },
+            config,
+        ) catch { _ => fail Failure.Fit }
+    }
+    let train_ns = fit_timer.elapsed_ns()
+
+    let predict_timer = std.time.Timer.start()
+    let predictions = if threads > 1 && test_rows >= 4096 {
+        model.predict_parallel(test_features, test_rows) catch { _ => fail Failure.Fit }
+    } else {
+        model.predict(test_features, test_rows) catch { _ => fail Failure.Fit }
+    }
+    let predict_ns = predict_timer.elapsed_ns()
+
+    write_text("${prefix}.predictions.json", std.json.encode(predictions))?
+    write_report(prefix, train_ns, predict_ns, 0, train_rows, test_rows, features_count, trees)?
+
+    let oob_timer = std.time.Timer.start()
+    let oob = model.oob_predictions(oob_features, train_rows) catch { _ => fail Failure.Fit }
+    let oob_ns = oob_timer.elapsed_ns()
+    write_oob(prefix, oob.values, oob.counts)?
+    write_report(prefix, train_ns, predict_ns, oob_ns, train_rows, test_rows, features_count, trees)?
+}
+
+/// Read little-endian float64 values from a binary file in bounded chunks.
+/// The returned vector owns row-major values; only one small byte chunk is live
+/// at a time, so loading does not hold a second full copy of the file.
+priv fn read_f64s(path: str) -> Vec<f64> needs { std.sys.Fs } fails { Failure } {
+    let meta = std.sys.Fs.lstat(path) catch { _ => fail Failure.Io }
+    let byte_len = meta.len
+    if byte_len % 8 != 0 {
+        fail Failure.Data
+    }
+    let count = byte_len / 8
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Read) catch { _ => fail Failure.Io }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let step: u64 = 8192
+    let offset: u64 = 0
+    while offset < count {
+        let remaining = count - offset
+        let take = if remaining < step { remaining } else { step }
+        let bytes = std.sys.Fs.read_exact_at(fd, offset * 8, take * 8) catch { _ => fail Failure.Io }
+        for index in 0..take {
+            let base = index * 8
+            let bits = bytes[base].to_u64()
+                | (bytes[base + 1].to_u64() << 8)
+                | (bytes[base + 2].to_u64() << 16)
+                | (bytes[base + 3].to_u64() << 24)
+                | (bytes[base + 4].to_u64() << 32)
+                | (bytes[base + 5].to_u64() << 40)
+                | (bytes[base + 6].to_u64() << 48)
+                | (bytes[base + 7].to_u64() << 56)
+            out.push(std.f64.from_bits(bits))
+        }
+        offset = offset + take
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+priv fn read_f64_matrix(
+    path: str,
+    columns: u64,
+) -> Vec<f64> needs { std.sys.Fs } fails { Failure } {
+    if columns == 0 {
+        fail Failure.Data
+    }
+    let values = read_f64s(path)?
+    if values.len() % columns != 0 {
+        fail Failure.Data
+    }
+    values
+}
+
+/// Binary scaling runner. It reads little-endian float64 matrices directly and
+/// skips out-of-bag computation, keeping memory and timing focused on fitting
+/// and predicting. Arguments:
+/// task train_x train_y test_x prefix trees max_features max_depth min_leaf
+/// min_split bootstrap sample_fraction seed classes columns
+priv fn run_binary(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if args.len() != 15 && args.len() != 16 {
+        fail Failure.Usage
+    }
+    let binary_classification = args[0] == "classification-bin"
+    let binary_regression = args[0] == "regression-bin"
+    if !binary_classification && !binary_regression {
+        fail Failure.Usage
+    }
+    let prefix = args[4]
+    let trees = parse_u64_arg(args[5])?
+    let max_depth = parse_u64_arg(args[7])?
+    let min_samples_leaf = parse_u64_arg(args[8])?
+    let min_samples_split = parse_u64_arg(args[9])?
+    let bootstrap = parse_u64_arg(args[10])?
+    let sample_fraction = parse_f64_arg(args[11])?
+    let seed = parse_u64_arg(args[12])?
+    let n_classes = parse_u64_arg(args[13])?
+    let columns = parse_u64_arg(args[14])?
+    let threads = if args.len() == 16 { parse_u64_arg(args[15])? } else { 1 }
+    if bootstrap > 1 || threads == 0 {
+        fail Failure.Usage
+    }
+    let max_features = parse_feature_rule(args[6], columns)?
+
+    let train_features = read_f64_matrix(args[1], columns)?
+    let train_rows = train_features.len() / columns
+    let train_targets = read_f64s(args[2])?
+    if train_targets.len() != train_rows {
+        fail Failure.Data
+    }
+    let test_features = read_f64_matrix(args[3], columns)?
+    let test_rows = test_features.len() / columns
+
+    let config = blood_forest.Config {
+        trees,
+        max_features,
+        max_depth,
+        min_samples_split,
+        min_samples_leaf,
+        bootstrap: bootstrap == 1,
+        sample_fraction,
+        seed,
+    }
+
+    if binary_classification {
+        let labels: Vec<u64> = Vec.with_capacity(train_rows)
+        for target in train_targets {
+            if target < 0.0 || target != target.floor() {
+                fail Failure.Data
+            }
+            labels.push(target.to_u64())
+        }
+        let fit_timer = std.time.Timer.start()
+        let model = if threads > 1 {
+            blood_forest.fit_classifier_parallel(
+                blood_forest.ClassifierData {
+                    features: train_features,
+                    labels,
+                    rows: train_rows,
+                    columns,
+                },
+                n_classes,
+                config,
+            ) catch { _ => fail Failure.Fit }
+        } else {
+            blood_forest.fit_classifier(
+                blood_forest.ClassifierData {
+                    features: train_features,
+                    labels,
+                    rows: train_rows,
+                    columns,
+                },
+                n_classes,
+                config,
+            ) catch { _ => fail Failure.Fit }
+        }
+        let train_ns = fit_timer.elapsed_ns()
+
+        let predict_timer = std.time.Timer.start()
+        let probabilities = if threads > 1 && test_rows >= 4096 {
+            model.predict_proba_parallel(test_features, test_rows) catch { _ => fail Failure.Fit }
+        } else {
+            model.predict_proba(test_features, test_rows) catch { _ => fail Failure.Fit }
+        }
+        let predict_ns = predict_timer.elapsed_ns()
+
+        let predicted_labels = if threads > 1 && test_rows >= 4096 {
+            model.predict_parallel(test_features, test_rows) catch { _ => fail Failure.Fit }
+        } else {
+            model.predict(test_features, test_rows) catch { _ => fail Failure.Fit }
+        }
+        write_text("${prefix}.probabilities.json", std.json.encode(probabilities))?
+        write_text("${prefix}.labels.json", std.json.encode(predicted_labels))?
+        write_report(prefix, train_ns, predict_ns, 0, train_rows, test_rows, columns, trees)?
+    } else {
+        let fit_timer = std.time.Timer.start()
+        let model = if threads > 1 {
+            blood_forest.fit_regressor_parallel(
+                blood_forest.RegressionData {
+                    features: train_features,
+                    targets: train_targets,
+                    rows: train_rows,
+                    columns,
+                },
+                config,
+            ) catch { _ => fail Failure.Fit }
+        } else {
+            blood_forest.fit_regressor(
+                blood_forest.RegressionData {
+                    features: train_features,
+                    targets: train_targets,
+                    rows: train_rows,
+                    columns,
+                },
+                config,
+            ) catch { _ => fail Failure.Fit }
+        }
+        let train_ns = fit_timer.elapsed_ns()
+
+        let predict_timer = std.time.Timer.start()
+        let predictions = if threads > 1 && test_rows >= 4096 {
+            model.predict_parallel(test_features, test_rows) catch { _ => fail Failure.Fit }
+        } else {
+            model.predict(test_features, test_rows) catch { _ => fail Failure.Fit }
+        }
+        let predict_ns = predict_timer.elapsed_ns()
+
+        write_text("${prefix}.predictions.json", std.json.encode(predictions))?
+        write_report(prefix, train_ns, predict_ns, 0, train_rows, test_rows, columns, trees)?
+    }
+}
+
+priv fn run(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if args.len() == 15 || args.len() == 16 {
+        run_binary(args)?
+        return
+    }
+    if args.len() != 13 && args.len() != 14 {
+        fail Failure.Usage
+    }
+    if args[0] == "classification" {
+        run_classification(args)?
+    } else if args[0] == "regression" {
+        run_regression(args)?
+    } else {
+        fail Failure.Usage
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let code = provide { std.tasks.PoolTasks } {
+        try { run(args)?; 0u8 } catch {
+            Failure.Usage => {
+                std.sys.Stdio.write_out("blood_forest_runner: invalid arguments\n")?
+                2u8
+            },
+            Failure.Io => {
+                std.sys.Stdio.write_out("blood_forest_runner: I/O error\n")?
+                1u8
+            },
+            Failure.Data => {
+                std.sys.Stdio.write_out("blood_forest_runner: malformed input table\n")?
+                1u8
+            },
+            Failure.Fit => {
+                std.sys.Stdio.write_out("blood_forest_runner: forest fit or prediction failed\n")?
+                1u8
+            },
+        }
+    }
+    code
+}

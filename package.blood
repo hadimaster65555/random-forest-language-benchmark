@@ -1,0 +1,6 @@
+Package {
+    name: "blood_forest"
+    version: "0.1.0"
+    entry: "blood_forest.cli.main"
+    toolchain: "0.0.23"
+}

@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+bin/
+benchmarks/work/
