@@ -22,6 +22,8 @@ The project pins Blood compiler **0.0.23** in `package.blood`.
 | `forest_tests.blood` | 13 library tests |
 | `benchmarks/` | Data preparation, engine runners, and comparison scripts |
 | `benchmarks/native/` | Native Rust, V, Odin, and Kova random forest runners |
+| `benchmarks/visualize.py` | Matplotlib/seaborn chart generator for benchmark results |
+| `results/figures/` | Generated benchmark charts used in this README |
 | `data/` | UCI CSV files and data notes |
 | `results/latest/` | Main comparison, single-thread |
 | `results/latest_mt/` | Main comparison, 8 threads |
@@ -272,143 +274,25 @@ The scaling settings are shallow on purpose. They keep the 1M-row case runnable 
 - Single-thread runs use one worker thread for all engines.
 - All-core runs use 8 worker threads for all engines.
 
-## Main comparison (7 trials)
+## Visual results (7 trials)
 
-### Core forests: single-thread median
+### Core forest comparison
 
-| Experiment | Engine | Fit (ms) | Predict (ms) | Peak RSS (MiB) |
-|---|---|---:|---:|---:|
-| Wine, 200 trees | Blood | 6.61 | **0.26** | 2.6 |
-| Wine, 200 trees | scikit-learn | 96.60 | 5.10 | 120.0 |
-| Wine, 200 trees | ranger | 9.00 | 3.00 | 202.4 |
-| Wine, 200 trees | Rust | **5.70** | **0.26** | **2.0** |
-| Wine, 200 trees | V | 14.67 | 0.29 | 3.8 |
-| Wine, 200 trees | Odin | 6.15 | **0.26** | 2.4 |
-| Wine, 200 trees | Kova | 8.75 | 0.29 | 2.4 |
-| Synthetic classification, 100 trees | Blood | 86.31 | 3.20 | 6.9 |
-| Synthetic classification, 100 trees | scikit-learn | 152.16 | 5.39 | 123.9 |
-| Synthetic classification, 100 trees | ranger | 77.00 | 9.00 | 213.6 |
-| Synthetic classification, 100 trees | Rust | **76.47** | 3.23 | **4.1** |
-| Synthetic classification, 100 trees | V | 218.17 | 3.48 | 8.4 |
-| Synthetic classification, 100 trees | Odin | 92.65 | **3.03** | 6.3 |
-| Synthetic classification, 100 trees | Kova | 123.12 | 3.46 | 4.8 |
-| Concrete, 200 trees | Blood | 110.05 | 6.16 | 17.0 |
-| Concrete, 200 trees | scikit-learn | 178.68 | 10.79 | 138.2 |
-| Concrete, 200 trees | ranger | **91.00** | 11.00 | 226.8 |
-| Concrete, 200 trees | Rust | 116.96 | **5.51** | **8.5** |
-| Concrete, 200 trees | V | 311.81 | 6.07 | 20.1 |
-| Concrete, 200 trees | Odin | 126.18 | 5.54 | 41.4 |
-| Concrete, 200 trees | Kova | 154.09 | 6.21 | 9.2 |
-| Synthetic regression, 100 trees | Blood | 119.16 | 5.38 | 14.7 |
-| Synthetic regression, 100 trees | scikit-learn | 149.99 | 7.46 | 134.2 |
-| Synthetic regression, 100 trees | ranger | 127.00 | 9.00 | 226.0 |
-| Synthetic regression, 100 trees | Rust | **103.58** | 4.98 | **8.4** |
-| Synthetic regression, 100 trees | V | 288.15 | 5.37 | 16.5 |
-| Synthetic regression, 100 trees | Odin | 125.91 | **4.65** | 38.4 |
-| Synthetic regression, 100 trees | Kova | 154.47 | 5.50 | 9.3 |
+![Core forest comparison — fit time, prediction time, and peak RSS at 1 and 8 threads](results/figures/main_comparison.png)
 
-### Core forests: 8-thread median
+*Each row pairs single-thread and 8-thread runs for one dataset. Every panel uses a log axis; lower is better. Points are medians of 7 rotated trials. Blood, Rust, V, Odin, and Kova produce identical predictions within each worker mode. Exact numbers and min–max ranges remain available as tables in the linked reports.*
 
-| Experiment | Engine | Fit (ms) | Predict (ms) | Peak RSS (MiB) |
-|---|---|---:|---:|---:|
-| Wine, 200 trees | Blood | 1.61 | **0.26** | 3.8 |
-| Wine, 200 trees | scikit-learn | 121.79 | 16.31 | 120.6 |
-| Wine, 200 trees | ranger | 6.00 | 3.00 | 202.5 |
-| Wine, 200 trees | Rust | **1.47** | **0.26** | **2.4** |
-| Wine, 200 trees | V | 5.20 | 0.29 | 6.7 |
-| Wine, 200 trees | Odin | 1.63 | 0.27 | 7.9 |
-| Wine, 200 trees | Kova | 1.89 | 0.32 | 5.5 |
-| Synthetic classification, 100 trees | Blood | 18.71 | 3.16 | 9.1 |
-| Synthetic classification, 100 trees | scikit-learn | 91.49 | 16.32 | 125.5 |
-| Synthetic classification, 100 trees | ranger | 24.00 | 5.00 | 213.8 |
-| Synthetic classification, 100 trees | Rust | **16.74** | 3.24 | **4.9** |
-| Synthetic classification, 100 trees | V | 43.53 | 3.56 | 10.7 |
-| Synthetic classification, 100 trees | Odin | 20.61 | **3.00** | 14.7 |
-| Synthetic classification, 100 trees | Kova | 23.94 | 3.50 | 11.1 |
-| Concrete, 200 trees | Blood | **25.05** | 6.18 | 19.7 |
-| Concrete, 200 trees | scikit-learn | 111.34 | 15.35 | 139.2 |
-| Concrete, 200 trees | ranger | 28.00 | **5.00** | 225.8 |
-| Concrete, 200 trees | Rust | 26.07 | 5.59 | **9.6** |
-| Concrete, 200 trees | V | 71.17 | 6.15 | 21.7 |
-| Concrete, 200 trees | Odin | 25.21 | 5.37 | 53.9 |
-| Concrete, 200 trees | Kova | 30.29 | 6.21 | 16.8 |
-| Synthetic regression, 100 trees | Blood | 26.65 | 5.25 | 18.9 |
-| Synthetic regression, 100 trees | scikit-learn | 72.94 | 16.45 | 136.6 |
-| Synthetic regression, 100 trees | ranger | 34.00 | **4.00** | 227.1 |
-| Synthetic regression, 100 trees | Rust | **21.76** | 4.96 | **10.0** |
-| Synthetic regression, 100 trees | V | 62.96 | 5.37 | 17.5 |
-| Synthetic regression, 100 trees | Odin | 26.63 | 4.65 | 47.0 |
-| Synthetic regression, 100 trees | Kova | 29.75 | 5.56 | 18.7 |
+### Large-data scaling
 
-Blood, Rust, V, Odin, and Kova have identical predictions and quality metrics within each worker mode. scikit-learn and ranger use independent RNG streams, so their quality differs slightly. ranger's elapsed timer has millisecond resolution, which explains its rounded short prediction times.
+![Scaling overview — fit time, inference time, and peak RSS from 10K to 1M rows](results/figures/scaling_overview.png)
 
-## Large-data scaling (7 trials)
+*Scaling from 10K to 1M training rows with 100 features and a shared 100K-row test set. Points are medians; error bars show min–max across 7 trials. All panels use log scales; lower is better.*
 
-### Single-thread fit time (seconds, lower is better)
+### Cost of using 8 workers at 1M rows
 
-| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 0.009 | **0.009** | 0.027 | 0.012 | 0.015 | 0.026 | 0.083 |
-| 100,000 | 0.144 | **0.144** | 0.368 | 0.191 | 0.201 | 0.413 | 1.139 |
-| 500,000 | 0.886 | **0.851** | 1.280 | 1.135 | 1.047 | 2.661 | 6.026 |
-| 1,000,000 | 2.002 | **1.919** | 2.373 | 2.508 | 2.292 | 6.210 | 15.313 |
+![Worker scaling speedup — fit speedup, inference speedup, and peak RSS change](results/figures/worker_speedup.png)
 
-### Single-thread inference time on the shared 100K-row test set (ms, lower is better)
-
-| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 35.47 | 35.31 | 36.80 | 36.89 | 37.20 | **33.65** | 963.00 |
-| 100,000 | 34.70 | **33.07** | 34.24 | 34.59 | 37.00 | 43.73 | 923.00 |
-| 500,000 | 30.53 | **27.61** | 28.59 | 29.90 | 31.97 | 47.38 | 970.00 |
-| 1,000,000 | 29.15 | **26.13** | 27.92 | 27.80 | 30.28 | 46.35 | 950.00 |
-
-### Single-thread peak process RSS (MiB, lower is better)
-
-| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 97.5 | **93.4** | 129.2 | 97.8 | 95.0 | 280.4 | 651.7 |
-| 100,000 | 167.6 | **163.5** | 223.2 | 168.5 | 165.9 | 351.6 | 802.0 |
-| 500,000 | 476.8 | **474.9** | 609.3 | 484.0 | 477.9 | 883.8 | 2285.0 |
-| 1,000,000 | 879.5 | **868.7** | 1087.8 | 878.4 | 869.4 | 1498.6 | 2408.8 |
-
-### 8-thread fit time (seconds, lower is better)
-
-| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 0.003 | **0.003** | 0.006 | 0.004 | 0.004 | 0.024 | 0.074 |
-| 100,000 | 0.044 | **0.041** | 0.078 | 0.052 | 0.055 | 0.124 | 0.952 |
-| 500,000 | 0.303 | **0.279** | 0.365 | 0.394 | 0.363 | 0.871 | 5.142 |
-| 1,000,000 | 0.746 | **0.738** | 0.859 | 0.952 | 0.900 | 2.148 | 12.842 |
-
-### 8-thread inference time on the shared 100K-row test set (ms, lower is better)
-
-| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 14.73 | 12.76 | 12.53 | 16.17 | **11.14** | 24.42 | 989.00 |
-| 100,000 | 16.12 | 15.41 | 13.15 | 15.55 | **12.82** | 23.11 | 939.00 |
-| 500,000 | 20.85 | **14.54** | 16.71 | 24.51 | 18.19 | 26.32 | 974.00 |
-| 1,000,000 | 23.50 | **17.54** | 18.57 | 24.15 | 21.13 | 27.23 | 968.00 |
-
-### 8-thread peak process RSS (MiB, lower is better)
-
-| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 101.3 | **95.1** | 129.4 | 98.3 | 100.6 | 288.7 | 650.3 |
-| 100,000 | 173.7 | **165.6** | 224.2 | 171.5 | 176.5 | 390.5 | 812.9 |
-| 500,000 | 503.5 | **493.0** | 610.2 | 500.8 | 505.5 | 1062.5 | 2242.8 |
-| 1,000,000 | 932.0 | **904.4** | 1088.5 | 910.9 | 916.3 | 1863.5 | 2414.0 |
-
-### Effect of 8 workers at 1M rows
-
-| Engine | Fit 1→8 threads (s) | Fit speedup | Inference 1→8 threads (ms) | Inference speedup | Peak RSS change |
-|---|---:|---:|---:|---:|---:|
-| Blood | 2.002 → 0.746 | 2.68× | 29.15 → 23.50 | 1.24× | +6.0% |
-| Rust | 1.919 → 0.738 | 2.60× | 26.13 → 17.54 | 1.49× | +4.1% |
-| V | 2.373 → 0.859 | 2.76× | 27.92 → 18.57 | 1.50× | +0.1% |
-| Odin | 2.508 → 0.952 | 2.63× | 27.80 → 24.15 | 1.15× | +3.7% |
-| Kova | 2.292 → 0.900 | 2.55× | 30.28 → 21.13 | 1.43× | +5.4% |
-| scikit-learn | 6.210 → 2.148 | 2.89× | 46.35 → 27.23 | 1.70× | +24.3% |
-| ranger | 15.313 → 12.842 | 1.19× | 950.00 → 968.00 | 0.98× | +0.2% |
+*Effect of using 8 workers instead of 1 at 1M rows. Bars start at zero; dashed lines mark 1× speedup and 0% memory change.*
 
 ### Multi-language findings after optimization
 
@@ -454,6 +338,14 @@ uv run python -m benchmarks.run_scaling --threads 8 --trials 7 \
 ```
 
 Add `--force-data` to regenerate the ~1.4 GB scaling inputs. Use `--skip-build` to reuse existing binaries. Native runners are built by `benchmarks/native_runners.py` unless `--skip-build` is passed. Subset runs use separate `*_subset_*` directories and do not overwrite the full reports.
+
+Regenerate the three charts from the latest seven-engine result JSON files:
+
+```sh
+uv run python -m benchmarks.visualize
+```
+
+This writes `results/figures/main_comparison.png`, `results/figures/scaling_overview.png`, and `results/figures/worker_speedup.png`. The Markdown reports keep their numeric tables as the accessible data-table alternative to the charts.
 
 ## Caveats
 

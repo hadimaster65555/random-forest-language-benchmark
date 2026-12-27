@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Reproducible benchmark harness for the Blood random forest implementation"
 requires-python = ">=3.12"
 dependencies = [
+    "matplotlib>=3.11.2",
     "numpy>=2.0",
     "scikit-learn>=1.6",
+    "seaborn>=0.13.2",
 ]
