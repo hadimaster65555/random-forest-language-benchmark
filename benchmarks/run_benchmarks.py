@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -35,10 +36,12 @@ from benchmarks.specs import (
     resolve_max_features,
 )
 from benchmarks.native_runners import (
+    ALL_ENGINES,
     NATIVE_ENGINES,
     build_native,
     native_version,
     parse_engines,
+    report_variant,
     runner_path,
 )
 
@@ -50,8 +53,10 @@ BLOOD_RUNNER = ROOT / "bin" / "blood_forest_runner"
 CSV_COLUMNS = [
     "experiment", "suite", "dataset", "task", "engine", "version", "trees",
     "features", "max_features", "max_depth", "min_samples_leaf",
-    "min_samples_split", "bootstrap", "seed", "threads", "train_rows", "test_rows",
-    "train_ms", "predict_ms", "peak_rss_mib", "accuracy", "macro_f1",
+    "min_samples_split", "bootstrap", "seed", "threads", "trials",
+    "train_rows", "test_rows", "train_ms", "train_ms_min", "train_ms_max",
+    "predict_ms", "predict_ms_min", "predict_ms_max", "peak_rss_mib",
+    "peak_rss_mib_min", "peak_rss_mib_max", "accuracy", "macro_f1",
     "log_loss", "rmse", "mae", "r2", "oob_coverage", "oob_mean_count",
     "oob_accuracy", "oob_log_loss", "oob_rmse",
 ]
@@ -238,6 +243,7 @@ def load_native_result(
     k: int | None,
     version: str,
     threads: int = 1,
+    train_truth: np.ndarray | None = None,
 ) -> dict[str, Any]:
     timing = json.loads((engine_dir / "result.timing.json").read_text())
     result: dict[str, Any] = {
@@ -246,7 +252,7 @@ def load_native_result(
         "task": task,
         "train_ns": int(timing["train_ns"]),
         "predict_ns": int(timing["predict_ns"]),
-        "oob_ns": 0,
+        "oob_ns": int(timing.get("oob_ns", 0)),
         "train_rows": int(timing["train_rows"]),
         "test_rows": int(timing["test_rows"]),
         "features": int(timing["features"]),
@@ -272,6 +278,20 @@ def load_native_result(
     else:
         result["predictions"] = json.loads(
             (engine_dir / "result.predictions.json").read_text()
+        )
+    if (
+        train_truth is not None
+        and (engine_dir / "result.oob_values.json").exists()
+        and (engine_dir / "result.oob_counts.json").exists()
+    ):
+        result["oob"] = oob_metrics_blood(
+            engine_dir,
+            task,
+            train_truth,
+            k,
+            int(result["train_ns"]),
+            int(result["predict_ns"]),
+            int(result["oob_ns"]),
         )
     return result
 
@@ -321,6 +341,7 @@ def run_experiment(
     blood_version: str,
     threads: int = 1,
     engine_versions: dict[str, str] | None = None,
+    trials: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     dataset_dir = WORK_DIR / spec.dataset
     train = dataset_dir / "train.tsv"
@@ -344,99 +365,149 @@ def run_experiment(
     config_path = experiment_dir / "config.json"
     config_path.write_text(json.dumps(config, indent=2) + "\n")
 
+    all_rows: dict[str, list[dict[str, Any]]] = {engine: [] for engine in ENGINES}
+    raw_runs: dict[str, list[dict[str, Any]]] = {engine: [] for engine in ENGINES}
+    versions = engine_versions or {}
+
+    for trial in range(trials):
+        order = list(ENGINES)
+        shift = trial % len(order)
+        order = order[shift:] + order[:shift]
+        for engine in order:
+            engine_dir = experiment_dir / f"trial_{trial}" / engine
+            engine_dir.mkdir(parents=True, exist_ok=True)
+            if engine == "blood":
+                command, _ = blood_command(spec, columns, train, test, engine_dir, k, threads)
+                output_path = engine_dir / "result.timing.json"
+            elif engine == "scikit-learn":
+                output_path = engine_dir / "result.json"
+                command = [
+                    sys.executable, str(ROOT / "benchmarks" / "run_python.py"),
+                    spec.task, str(train), str(test), str(config_path), str(output_path),
+                ]
+            elif engine == "ranger":
+                output_path = engine_dir / "result.json"
+                command = [
+                    "Rscript", str(ROOT / "benchmarks" / "run_ranger.R"),
+                    spec.task, str(train), str(test), str(config_path), str(output_path),
+                ]
+            elif engine in NATIVE_ENGINES:
+                command, _ = native_command(engine, spec, columns, train, test, engine_dir, k, threads)
+                output_path = engine_dir / "result.timing.json"
+            else:
+                raise AssertionError(engine)
+
+            print(
+                f"  [{spec.name}] trial {trial + 1}/{trials} {engine} ...",
+                flush=True,
+            )
+            peak_rss, wall_s = run_measured(command, engine_dir / "process.log", threads)
+            if not output_path.exists():
+                raise RuntimeError(f"{engine} did not write {output_path}")
+
+            if engine == "blood":
+                result = load_blood_result(
+                    engine_dir, spec, spec.task, k, train_truth, blood_version, threads
+                )
+            elif engine in NATIVE_ENGINES:
+                result = load_native_result(
+                    engine,
+                    engine_dir,
+                    spec,
+                    spec.task,
+                    k,
+                    versions.get(engine, "unknown"),
+                    threads,
+                    train_truth,
+                )
+            else:
+                result = json.loads(output_path.read_text())
+                result["oob"] = None
+                result["oob_ns"] = None
+            raw_runs[engine].append(result)
+            if spec.task == "classification":
+                metrics = classification_metrics(
+                    result["labels"], result["probabilities"], test_truth, k or 0
+                )
+            else:
+                metrics = regression_metrics(result["predictions"], test_truth)
+
+            oob = result.get("oob")
+            row = {
+                "experiment": spec.name,
+                "suite": spec.suite,
+                "dataset": spec.dataset,
+                "task": spec.task,
+                "engine": engine,
+                "version": result.get("version", "unknown"),
+                "trees": spec.trees,
+                "features": columns,
+                "max_features": resolve_max_features(spec, columns),
+                "max_depth": spec.max_depth,
+                "min_samples_leaf": spec.min_samples_leaf,
+                "min_samples_split": spec.min_samples_split,
+                "bootstrap": spec.bootstrap,
+                "seed": spec.seed,
+                "threads": threads,
+                "train_rows": result["train_rows"],
+                "test_rows": result["test_rows"],
+                "train_ns": int(result["train_ns"]),
+                "predict_ns": int(result["predict_ns"]),
+                "train_ms": int(result["train_ns"]) / 1e6,
+                "predict_ms": int(result["predict_ns"]) / 1e6,
+                "peak_rss_bytes": peak_rss,
+                "peak_rss_mib": None if peak_rss is None else peak_rss / (1024 * 1024),
+                "wall_s": wall_s,
+                **metrics,
+                "oob_coverage": None if not oob else oob["coverage"],
+                "oob_mean_count": None if not oob else oob["mean_count"],
+                "oob_accuracy": None if not oob else oob["accuracy"],
+                "oob_log_loss": None if not oob else oob["log_loss"],
+                "oob_rmse": None if not oob else oob["rmse"],
+                "oob_covered_rows": None if not oob else oob["covered_rows"],
+                "oob_total_rows": None if not oob else oob["total_rows"],
+                "oob_ns": result.get("oob_ns"),
+            }
+            all_rows[engine].append(row)
+
     records: list[dict[str, Any]] = []
     raw: dict[str, dict[str, Any]] = {}
     for engine in ENGINES:
-        engine_dir = experiment_dir / engine
-        engine_dir.mkdir(parents=True, exist_ok=True)
-        if engine == "blood":
-            command, _ = blood_command(spec, columns, train, test, engine_dir, k, threads)
-            output_path = engine_dir / "result.timing.json"
-        elif engine == "scikit-learn":
-            output_path = engine_dir / "result.json"
-            command = [
-                sys.executable, str(ROOT / "benchmarks" / "run_python.py"),
-                spec.task, str(train), str(test), str(config_path), str(output_path),
-            ]
-        elif engine == "ranger":
-            output_path = engine_dir / "result.json"
-            command = [
-                "Rscript", str(ROOT / "benchmarks" / "run_ranger.R"),
-                spec.task, str(train), str(test), str(config_path), str(output_path),
-            ]
-        elif engine in NATIVE_ENGINES:
-            command, _ = native_command(engine, spec, columns, train, test, engine_dir, k, threads)
-            output_path = engine_dir / "result.timing.json"
-        else:
-            raise AssertionError(engine)
-
-        print(f"  [{spec.name}] {engine} ...", flush=True)
-        peak_rss, wall_s = run_measured(command, engine_dir / "process.log", threads)
-        if not output_path.exists():
-            raise RuntimeError(f"{engine} did not write {output_path}")
-
-        versions = engine_versions or {}
-        if engine == "blood":
-            result = load_blood_result(
-                engine_dir, spec, spec.task, k, train_truth, blood_version, threads
-            )
-        elif engine in NATIVE_ENGINES:
-            result = load_native_result(
-                engine,
-                engine_dir,
-                spec,
-                spec.task,
-                k,
-                versions.get(engine, "unknown"),
-                threads,
-            )
-        else:
-            result = json.loads(output_path.read_text())
-            result["oob"] = None
-            result["oob_ns"] = None
-        raw[engine] = result
-        if spec.task == "classification":
-            metrics = classification_metrics(result["labels"], result["probabilities"], test_truth, k or 0)
-        else:
-            metrics = regression_metrics(result["predictions"], test_truth)
-
-        oob = result.get("oob")
-        row = {
-            "experiment": spec.name,
-            "suite": spec.suite,
-            "dataset": spec.dataset,
-            "task": spec.task,
-            "engine": engine,
-            "version": result.get("version", "unknown"),
-            "trees": spec.trees,
-            "features": columns,
-            "max_features": resolve_max_features(spec, columns),
-            "max_depth": spec.max_depth,
-            "min_samples_leaf": spec.min_samples_leaf,
-            "min_samples_split": spec.min_samples_split,
-            "bootstrap": spec.bootstrap,
-            "seed": spec.seed,
-            "threads": threads,
-            "train_rows": result["train_rows"],
-            "test_rows": result["test_rows"],
-            "train_ns": int(result["train_ns"]),
-            "predict_ns": int(result["predict_ns"]),
-            "train_ms": int(result["train_ns"]) / 1e6,
-            "predict_ms": int(result["predict_ns"]) / 1e6,
+        runs = all_rows[engine]
+        train_values = [r["train_ns"] for r in runs]
+        predict_values = [r["predict_ns"] for r in runs]
+        train_ns = int(round(statistics.median(train_values)))
+        predict_ns = int(round(statistics.median(predict_values)))
+        rss_values = [r["peak_rss_bytes"] for r in runs if r["peak_rss_bytes"] is not None]
+        peak_rss = int(round(statistics.median(rss_values))) if rss_values else None
+        wall_s = statistics.median([r["wall_s"] for r in runs])
+        chosen_index = min(
+            range(len(runs)),
+            key=lambda index: abs(runs[index]["train_ns"] - train_ns),
+        )
+        chosen = runs[chosen_index]
+        raw[engine] = raw_runs[engine][chosen_index]
+        oob_ns_values = [r["oob_ns"] for r in runs if r.get("oob_ns") is not None]
+        oob_ns = int(round(statistics.median(oob_ns_values))) if oob_ns_values else None
+        records.append({
+            **chosen,
+            "trials": trials,
+            "train_ns": train_ns,
+            "predict_ns": predict_ns,
+            "train_ms": train_ns / 1e6,
+            "train_ms_min": min(train_values) / 1e6,
+            "train_ms_max": max(train_values) / 1e6,
+            "predict_ms": predict_ns / 1e6,
+            "predict_ms_min": min(predict_values) / 1e6,
+            "predict_ms_max": max(predict_values) / 1e6,
             "peak_rss_bytes": peak_rss,
             "peak_rss_mib": None if peak_rss is None else peak_rss / (1024 * 1024),
+            "peak_rss_mib_min": None if not rss_values else min(rss_values) / (1024 * 1024),
+            "peak_rss_mib_max": None if not rss_values else max(rss_values) / (1024 * 1024),
             "wall_s": wall_s,
-            **metrics,
-            "oob_coverage": None if not oob else oob["coverage"],
-            "oob_mean_count": None if not oob else oob["mean_count"],
-            "oob_accuracy": None if not oob else oob["accuracy"],
-            "oob_log_loss": None if not oob else oob["log_loss"],
-            "oob_rmse": None if not oob else oob["rmse"],
-            "oob_covered_rows": None if not oob else oob["covered_rows"],
-            "oob_total_rows": None if not oob else oob["total_rows"],
-            "oob_ns": result.get("oob_ns"),
-        }
-        records.append(row)
+            "oob_ns": oob_ns,
+            "trial_records": [dict(run) for run in runs],
+        })
 
     comparisons: dict[str, dict[str, Any]] = {}
     for i, first in enumerate(ENGINES):
@@ -481,6 +552,19 @@ def fmt(value: float | None, digits: int = 3) -> str:
     return f"{value:.{digits}f}"
 
 
+def fmt_spread(
+    value: float | None,
+    low: float | None,
+    high: float | None,
+    digits: int,
+    trials: int,
+) -> str:
+    text = fmt(value, digits)
+    if trials > 1:
+        text += f" [{fmt(low, digits)}–{fmt(high, digits)}]"
+    return text
+
+
 def markdown_table(headers: list[str], rows: list[list[str]]) -> str:
     lines = ["| " + " | ".join(headers) + " |", "|" + "|".join(["---"] * len(headers)) + "|"]
     lines.extend("| " + " | ".join(row) + " |" for row in rows)
@@ -488,7 +572,7 @@ def markdown_table(headers: list[str], rows: list[list[str]]) -> str:
 
 
 def table_for_experiment(
-    records: list[dict[str, Any]], spec: Experiment,
+    records: list[dict[str, Any]], spec: Experiment, trials: int = 1,
 ) -> str:
     rows = []
     for rec in sorted(
@@ -499,15 +583,17 @@ def table_for_experiment(
             rows.append([
                 rec["engine"], rec["version"], fmt(rec["accuracy"], 4),
                 fmt(rec["macro_f1"], 4), fmt(rec["log_loss"], 4),
-                fmt(rec["train_ms"], 2), fmt(rec["predict_ms"], 2),
-                fmt(rec["peak_rss_mib"], 1),
+                fmt_spread(rec["train_ms"], rec.get("train_ms_min"), rec.get("train_ms_max"), 2, trials),
+                fmt_spread(rec["predict_ms"], rec.get("predict_ms_min"), rec.get("predict_ms_max"), 2, trials),
+                fmt_spread(rec["peak_rss_mib"], rec.get("peak_rss_mib_min"), rec.get("peak_rss_mib_max"), 1, trials),
             ])
         else:
             rows.append([
                 rec["engine"], rec["version"], fmt(rec["rmse"], 3),
                 fmt(rec["mae"], 3), fmt(rec["r2"], 4),
-                fmt(rec["train_ms"], 2), fmt(rec["predict_ms"], 2),
-                fmt(rec["peak_rss_mib"], 1),
+                fmt_spread(rec["train_ms"], rec.get("train_ms_min"), rec.get("train_ms_max"), 2, trials),
+                fmt_spread(rec["predict_ms"], rec.get("predict_ms_min"), rec.get("predict_ms_max"), 2, trials),
+                fmt_spread(rec["peak_rss_mib"], rec.get("peak_rss_mib_min"), rec.get("peak_rss_mib_max"), 1, trials),
             ])
     headers = (
         ["Engine", "Version", "Accuracy", "Macro-F1", "Log loss", "Fit (ms)", "Predict (ms)", "Peak RSS (MiB)"]
@@ -526,23 +612,27 @@ def build_report(
     lines: list[str] = []
     add = lines.append
 
-    add("# Random forests in Blood: comparison with scikit-learn and ranger")
+    add("# Random forests in Blood: multi-language comparison")
     add("")
     add(f"Generated {generated_at} on {environment['platform']}.")
     add("")
     add("## What was compared")
     add("")
     threads = int(environment.get("threads", 1))
+    trials = int(environment.get("trials", 1))
     thread_phrase = "one worker thread" if threads == 1 else f"{threads} worker threads"
+    trial_phrase = "one run" if trials == 1 else f"the median of {trials} runs"
     add(
         "The same headerless numeric splits were fitted by the selected engines: Blood, "
         "scikit-learn's `RandomForestClassifier` / `RandomForestRegressor`, R's `ranger`, "
-        "and native V, Rust, and Odin runners when selected. The native runners port the "
-        "same exact forest algorithm as Blood. All forests were built with "
-        f"{thread_phrase}. Fit and predict times measure only the library call inside "
-        "each engine process; process start-up, file reading and parsing are excluded. "
-        "Peak RSS is the whole engine process's maximum resident set, so it includes the "
-        "runtime and input data and is not model-only memory."
+        "and native Rust, V, Odin, and Kova runners when selected. The native runners "
+        "port the same exact forest algorithm as Blood and include the same feature "
+        "validation in their timed fit and prediction calls. All forests were built with "
+        f"{thread_phrase}; each cell uses {trial_phrase} with rotated engine order. Fit and "
+        "predict times measure only the library call inside each engine process; process "
+        "start-up, file reading and parsing are excluded. Peak RSS is the whole engine "
+        "process's maximum resident set, so it includes the runtime and input data and "
+        "is not model-only memory."
     )
     add("")
     add("## Environment and versions")
@@ -556,7 +646,8 @@ def build_report(
     add("")
     add(
         "Native build flags: Rust `cargo build --release`; V `-prod -cflags "
-        "'-ffp-contract=off'`; Odin `-o:speed`."
+        "'-ffp-contract=off'`; Odin `-o:speed`; Kova `kova build --release` with "
+        "runtime checks enabled."
     )
     add("")
     add("## Datasets and splits")
@@ -608,12 +699,13 @@ def build_report(
         "- **Task settings:** classification uses Gini impurity, probability averaging "
         "(ranger `probability = TRUE`), and averaged leaf probabilities in all engines. "
         "Regression uses squared-error / variance splits and leaf-mean averaging.\n"
-        "- **Randomness:** the same seed is supplied to each engine, but each engine has "
-        "its own pseudo-random stream, so bootstrap samples and feature subsets are not "
-        "the same draws. Forest predictions are therefore compared statistically, not for "
-        "bitwise equality.\n"
+        "- **Randomness:** the same seed is supplied to each engine, but library engines "
+        "have their own pseudo-random streams, so bootstrap samples and feature subsets "
+        "are not the same draws. Blood, Rust, V, Odin, and Kova use the same SplitMix64 "
+        "algorithm and therefore produce identical predictions.\n"
         "- **Out-of-bag:** ranger uses `oob.error = FALSE` while fitting so timing excludes "
-        "OOB work; Blood computes OOB estimates after its timed fit and prediction calls."
+        "OOB work; Blood and Kova compute OOB estimates after their timed fit and "
+        "prediction calls."
     )
     add("")
     add("## Classification results")
@@ -624,7 +716,7 @@ def build_report(
         add("")
         add(f"{spec.purpose} Test rows: {manifests[spec.dataset]['test_rows']}.")
         add("")
-        add(table_for_experiment(records, spec))
+        add(table_for_experiment(records, spec, trials))
         add("")
     add("## Tree-count scaling on synthetic classification")
     add("")
@@ -643,8 +735,10 @@ def build_report(
         ):
             scaling_rows.append([
                 str(spec.trees), rec["engine"], fmt(rec["accuracy"], 4),
-                fmt(rec["macro_f1"], 4), fmt(rec["train_ms"], 2),
-                fmt(rec["predict_ms"], 2), fmt(rec["peak_rss_mib"], 1),
+                fmt(rec["macro_f1"], 4),
+                fmt_spread(rec["train_ms"], rec.get("train_ms_min"), rec.get("train_ms_max"), 2, trials),
+                fmt_spread(rec["predict_ms"], rec.get("predict_ms_min"), rec.get("predict_ms_max"), 2, trials),
+                fmt_spread(rec["peak_rss_mib"], rec.get("peak_rss_mib_min"), rec.get("peak_rss_mib_max"), 1, trials),
             ])
     add(markdown_table(
         ["Trees", "Engine", "Accuracy", "Macro-F1", "Fit (ms)", "Predict (ms)",
@@ -659,7 +753,7 @@ def build_report(
         add("")
         add(f"{spec.purpose} Test rows: {manifests[spec.dataset]['test_rows']}.")
         add("")
-        add(table_for_experiment(records, spec))
+        add(table_for_experiment(records, spec, trials))
         add("")
     add("Metrics on the held-out split: higher accuracy, macro-F1 and R² are better; lower log loss, RMSE and MAE are better.")
     add("")
@@ -668,8 +762,8 @@ def build_report(
     add(
         "The tie-free fixtures (`parity_class`, `parity_reg`) have one informative feature "
         "with an unambiguous best split at every node and one noise feature. All three "
-        "engines fit one unpruned tree without bootstrap or feature subsampling; the "
-        "harness refuses to finish if their predictions differ beyond a tiny tolerance. "
+        "selected engines fit one unpruned tree without bootstrap or feature subsampling; "
+        "the harness refuses to finish if their predictions differ beyond a tiny tolerance. "
         "The two real-dataset single-tree runs use the same rule but can disagree when "
         "equally good splits exist, because each implementation scans features in a "
         "different order. This is why full single-tree predictions on Wine and Concrete "
@@ -680,7 +774,7 @@ def build_report(
     def add_single_tree(spec: Experiment) -> None:
         add(f"#### {spec.name}")
         add("")
-        add(table_for_experiment(records, spec))
+        add(table_for_experiment(records, spec, trials))
         add("")
         pair_rows = []
         for pair, values in comparisons[spec.name].items():
@@ -713,21 +807,21 @@ def build_report(
     add("")
     for spec in [s for s in CORE_EXPERIMENTS if s.suite == "parity"]:
         add_single_tree(spec)
-    add("## Out-of-bag diagnostics for Blood")
+    add("## Out-of-bag diagnostics")
     add("")
     add(
-        "Blood computes OOB predictions only from trees that did not include a training "
-        "row in their bootstrap sample. `coverage` is the share of training rows with at "
-        "least one such tree; `mean count` is the average number of OOB trees per row. "
-        "These figures are diagnostics and are not measured forest timings."
+        "Blood and Kova compute OOB predictions only from trees that did not include a "
+        "training row in their bootstrap sample. `coverage` is the share of training rows "
+        "with at least one such tree; `mean count` is the average number of OOB trees per "
+        "row. These figures are diagnostics and are not measured forest timings."
     )
     add("")
     oob_rows = []
     for rec in records:
-        if rec["engine"] != "blood" or rec["oob_coverage"] is None:
+        if rec["oob_coverage"] is None:
             continue
         oob_rows.append([
-            rec["experiment"], fmt(rec["oob_coverage"], 3),
+            rec["experiment"], rec["engine"], fmt(rec["oob_coverage"], 3),
             fmt(rec["oob_mean_count"], 1),
             fmt(rec["oob_accuracy"], 4),
             fmt(rec["oob_log_loss"], 4),
@@ -735,16 +829,25 @@ def build_report(
             fmt((rec["oob_ns"] or 0) / 1e6, 2),
         ])
     add(markdown_table(
-        ["Experiment", "Coverage", "Mean count", "OOB accuracy", "OOB log loss",
-         "OOB RMSE", "OOB time (ms)"],
+        ["Experiment", "Engine", "Coverage", "Mean count", "OOB accuracy",
+         "OOB log loss", "OOB RMSE", "OOB time (ms)"],
         oob_rows,
     ))
     add("")
     add("## How to read these timings")
     add("")
-    add(
-        "- Each configuration is a single run. Timings can move with CPU frequency, "
+    timing_runs = (
+        "Each configuration is a single run. Timings can move with CPU frequency, "
         "cache state and scheduling noise; no confidence intervals are reported.\n"
+        if trials == 1 else
+        f"Fit, prediction, and peak RSS are medians of {trials} trials with rotated engine "
+        "order; brackets show the minimum and maximum observed values. Accuracy, F1, log "
+        "loss, RMSE, MAE, and R² are computed from the trial closest to the median fit "
+        "time; deterministic engines produce the same predictions in every trial. All "
+        "per-trial scalar records are kept in `results.json`.\n"
+    )
+    add(
+        "- " + timing_runs +
         "- R's elapsed timer has millisecond resolution, so very short ranger "
         "prediction times are quantized.\n"
         "- Peak RSS is a whole-process measure. Comparing runners with different "
@@ -760,7 +863,10 @@ def build_report(
     engine_arg = ""
     if tuple(ENGINES) != DEFAULT_ENGINES:
         engine_arg = f" --engines {','.join(ENGINES)}"
-    add(f"uv run python -m benchmarks.run_benchmarks --threads {threads}{engine_arg}")
+    add(
+        f"uv run python -m benchmarks.run_benchmarks --threads {threads} "
+        f"--trials {trials}{engine_arg}"
+    )
     add("```")
     add("")
     add(
@@ -809,24 +915,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-build", action="store_true", help="use existing runners")
     parser.add_argument("--threads", type=int, default=1, help="worker threads per engine (default 1)")
+    parser.add_argument("--trials", type=int, default=1, help="repeated runs per cell (default 1)")
     parser.add_argument(
         "--engines",
         default="blood,scikit-learn,ranger",
-        help="comma-separated engines (blood,scikit-learn,ranger,rust,v,odin)",
+        help="comma-separated engines (blood,scikit-learn,ranger,rust,v,odin,kova)",
     )
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads must be at least 1")
+    if args.trials < 1:
+        parser.error("--trials must be at least 1")
     try:
         ENGINES = parse_engines(args.engines)
     except ValueError as error:
         parser.error(str(error))
-    has_native = any(engine in NATIVE_ENGINES for engine in ENGINES)
-    suffix = ""
-    if has_native:
-        suffix += "_lang"
-    if args.threads > 1:
-        suffix += "_mt"
+    suffix = report_variant(ENGINES, args.threads, DEFAULT_ENGINES)
     if suffix:
         RUNS_DIR = ROOT / "benchmarks" / "work" / f"runs{suffix}"
         RESULTS_DIR = ROOT / "results" / f"latest{suffix}"
@@ -881,6 +985,7 @@ def main() -> int:
             if memory_bytes and memory_bytes.isdigit() else "unknown"
         ),
         "threads": args.threads,
+        "trials": args.trials,
         "blood": blood_version,
         "python": platform.python_version(),
         "scikit_learn": sklearn.__version__,
@@ -902,7 +1007,7 @@ def main() -> int:
         manifest = manifests[spec.dataset]
         print(f"Running {spec.name} ({spec.task}, {spec.trees} trees)...", flush=True)
         records, comparisons = run_experiment(
-            spec, manifest, blood_version, args.threads, engine_versions
+            spec, manifest, blood_version, args.threads, engine_versions, args.trials
         )
         all_records.extend(records)
         all_comparisons[spec.name] = comparisons

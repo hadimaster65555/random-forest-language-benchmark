@@ -28,17 +28,19 @@ Rng :: struct {
 }
 
 Observation :: struct {
+	key:   u64,
 	value: f64,
 	row:   int,
 }
 
+LEAF_FEATURE :: u32(0xFFFFFFFF)
+
 Node :: struct {
-	leaf:         bool,
-	feature:      int,
 	threshold:    f64,
-	left:         int,
-	right:        int,
-	value_offset: int,
+	feature:      u32,
+	left:         u32,
+	right:        u32,
+	value_offset: u32,
 }
 
 Tree :: struct {
@@ -47,10 +49,12 @@ Tree :: struct {
 }
 
 Scratch :: struct {
-	observations:  [dynamic]Observation,
-	feature_order: [dynamic]int,
-	left_counts:   []int,
-	totals:        []int,
+	observations:     [dynamic]Observation,
+	observations_tmp: []Observation,
+	radix_counts:     []int,
+	feature_order:    [dynamic]int,
+	left_counts:      []int,
+	totals:           []int,
 }
 
 Tree_Worker_Data :: struct {
@@ -148,22 +152,20 @@ threshold_between :: proc(low: f64, high: f64) -> f64 {
 
 leaf_node :: proc(value_offset: int) -> Node {
 	return Node {
-		leaf         = true,
-		feature      = 0,
 		threshold    = 0.0,
+		feature      = LEAF_FEATURE,
 		left         = 0,
 		right        = 0,
-		value_offset = value_offset,
+		value_offset = u32(value_offset),
 	}
 }
 
 internal_node :: proc(feature: int, threshold: f64, left: int, right: int) -> Node {
 	return Node {
-		leaf         = false,
-		feature      = feature,
 		threshold    = threshold,
-		left         = left,
-		right        = right,
+		feature      = u32(feature),
+		left         = u32(left),
+		right        = u32(right),
 		value_offset = 0,
 	}
 }
@@ -185,6 +187,8 @@ sample_count :: proc(rows: int, config: Config) -> int {
 prepare_scratch :: proc(max_samples: int, columns: int, n_classes: int) -> Scratch {
 	s: Scratch
 	s.observations = make([dynamic]Observation, 0, max_samples)
+	s.observations_tmp = make([]Observation, max_samples)
+	s.radix_counts = make([]int, 2048)
 	s.feature_order = make([dynamic]int, 0, columns)
 	s.left_counts = make([]int, n_classes)
 	s.totals = make([]int, n_classes)
@@ -206,22 +210,81 @@ draw_bag :: proc(rows: int, config: Config, rng: ^Rng) -> []int {
 	return indices
 }
 
+RADIX_THRESHOLD :: 2048
+RADIX_SIZE :: 2048
+RADIX_MASK :: u64(2047)
+
+observation_less :: proc(a, b: Observation) -> bool {
+	if a.key != b.key {
+		return a.key < b.key
+	}
+	return a.row < b.row
+}
+
+observation_row_less :: proc(a, b: Observation) -> bool {
+	return a.row < b.row
+}
+
+radix_pass :: proc(src: []Observation, dst: []Observation, counts: []int, shift: u32, n: int) {
+	for i in 0..<RADIX_SIZE {
+		counts[i] = 0
+	}
+	for index in 0..<n {
+		bucket := int((src[index].key >> shift) & RADIX_MASK)
+		counts[bucket] += 1
+	}
+	total := 0
+	for i in 0..<RADIX_SIZE {
+		value := counts[i]
+		counts[i] = total
+		total += value
+	}
+	for index in 0..<n {
+		item := src[index]
+		bucket := int((item.key >> shift) & RADIX_MASK)
+		position := counts[bucket]
+		dst[position] = item
+		counts[bucket] = position + 1
+	}
+}
+
+radix_sort_observations :: proc(xs: []Observation, tmp: []Observation, counts: []int) {
+	n := len(xs)
+	if n < RADIX_THRESHOLD {
+		slice.sort_by(xs, observation_less)
+		return
+	}
+	radix_pass(xs, tmp, counts, 0, n)
+	radix_pass(tmp, xs, counts, 11, n)
+	radix_pass(xs, tmp, counts, 22, n)
+	radix_pass(tmp, xs, counts, 33, n)
+	radix_pass(xs, tmp, counts, 44, n)
+	radix_pass(tmp, xs, counts, 55, n)
+	start := 0
+	for start < n {
+		key := xs[start].key
+		end := start + 1
+		for end < n && xs[end].key == key {
+			end += 1
+		}
+		if end - start > 1 && !(start == 0 && end == n) {
+			slice.sort_by(xs[start:end], observation_row_less)
+		}
+		start = end
+	}
+}
+
 fill_observations :: proc(scratch: ^Scratch, features: []f64, feature: int, columns: int, indices: []int) {
 	clear(&scratch.observations)
 	for row in indices {
+		value := features[row * columns + feature]
 		append(&scratch.observations, Observation{
-			value = features[row * columns + feature],
+			key   = f64_sort_key(value),
+			value = value,
 			row   = row,
 		})
 	}
-	slice.sort_by(scratch.observations[:], proc(a, b: Observation) -> bool {
-		ka := f64_sort_key(a.value)
-		kb := f64_sort_key(b.value)
-		if ka != kb {
-			return ka < kb
-		}
-		return a.row < b.row
-	})
+	radix_sort_observations(scratch.observations[:], scratch.observations_tmp, scratch.radix_counts)
 }
 
 add_class_leaf :: proc(tree: ^Tree, totals: []int, total: int) -> int {
@@ -296,8 +359,9 @@ build_classifier_node :: proc(
 			right_sq += total * total
 		}
 		for position in 0..<(samples - 1) {
-			observation := scratch.observations[position]
-			label := int(labels[observation.row])
+			value := scratch.observations[position].value
+			row := scratch.observations[position].row
+			label := int(labels[row])
 			before := scratch.left_counts[label]
 			after := before + 1
 			scratch.left_counts[label] = after
@@ -307,8 +371,8 @@ build_classifier_node :: proc(
 			right_before := f64(scratch.totals[label] - before)
 			right_after := f64(scratch.totals[label] - after)
 			right_sq += right_after * right_after - right_before * right_before
-			next_obs := scratch.observations[position + 1]
-			if observation.value == next_obs.value {
+			next_value := scratch.observations[position + 1].value
+			if value == next_value {
 				continue
 			}
 			left := position + 1
@@ -322,7 +386,7 @@ build_classifier_node :: proc(
 			if score > best_score {
 				best_score = score
 				best_feature = feature
-				best_threshold = threshold_between(observation.value, next_obs.value)
+				best_threshold = threshold_between(value, next_value)
 				found = true
 			}
 		}
@@ -331,20 +395,23 @@ build_classifier_node :: proc(
 		return add_class_leaf(tree, scratch.totals, samples)
 	}
 
-	left_indices := make([dynamic]int, 0, samples)
-	right_indices := make([dynamic]int, 0, samples)
-	for row in indices {
+	left_pos := 0
+	for index in 0..<samples {
+		row := indices[index]
 		value := features[row * columns + best_feature]
 		if value <= best_threshold {
-			append(&left_indices, row)
-		} else {
-			append(&right_indices, row)
+			if left_pos != index {
+				tmp := indices[left_pos]
+				indices[left_pos] = indices[index]
+				indices[index] = tmp
+			}
+			left_pos += 1
 		}
 	}
 	node_id := len(tree.nodes)
 	append(&tree.nodes, leaf_node(0))
-	left_id := build_classifier_node(features, labels, columns, n_classes, left_indices[:], depth + 1, config, rng, tree, scratch)
-	right_id := build_classifier_node(features, labels, columns, n_classes, right_indices[:], depth + 1, config, rng, tree, scratch)
+	left_id := build_classifier_node(features, labels, columns, n_classes, indices[:left_pos], depth + 1, config, rng, tree, scratch)
+	right_id := build_classifier_node(features, labels, columns, n_classes, indices[left_pos:], depth + 1, config, rng, tree, scratch)
 	tree.nodes[node_id] = internal_node(best_feature, best_threshold, left_id, right_id)
 	return node_id
 }
@@ -433,12 +500,13 @@ build_regressor_node :: proc(
 		left_sum := 0.0
 		left_sq := 0.0
 		for position in 0..<(samples - 1) {
-			observation := scratch.observations[position]
-			delta := targets[observation.row] - mean
+			value := scratch.observations[position].value
+			row := scratch.observations[position].row
+			delta := targets[row] - mean
 			left_sum += delta
 			left_sq += delta * delta
-			next_obs := scratch.observations[position + 1]
-			if observation.value == next_obs.value {
+			next_value := scratch.observations[position + 1].value
+			if value == next_value {
 				continue
 			}
 			left := position + 1
@@ -454,7 +522,7 @@ build_regressor_node :: proc(
 			if error < best_error {
 				best_error = error
 				best_feature = feature
-				best_threshold = threshold_between(observation.value, next_obs.value)
+				best_threshold = threshold_between(value, next_value)
 				found = true
 			}
 		}
@@ -624,13 +692,13 @@ leaf_for :: proc(tree: Tree, features: []f64, row: int, columns: int) -> int {
 	node_id := 0
 	for {
 		node := tree.nodes[node_id]
-		if node.leaf {
-			return node.value_offset
+		if node.feature == LEAF_FEATURE {
+			return int(node.value_offset)
 		}
-		if features[base + node.feature] <= node.threshold {
-			node_id = node.left
+		if features[base + int(node.feature)] <= node.threshold {
+			node_id = int(node.left)
 		} else {
-			node_id = node.right
+			node_id = int(node.right)
 		}
 	}
 	return 0

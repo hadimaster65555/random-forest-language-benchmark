@@ -1,4 +1,4 @@
-"""Helpers for the native V, Rust, and Odin random forest runners."""
+"""Helpers for the native Rust, V, Odin, and Kova random forest runners."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / "bin"
-NATIVE_ENGINES = ("rust", "v", "odin")
+NATIVE_ENGINES = ("rust", "v", "odin", "kova")
 DEFAULT_ENGINES = ("blood", "scikit-learn", "ranger")
 ALL_ENGINES = DEFAULT_ENGINES + NATIVE_ENGINES
 
@@ -32,6 +32,25 @@ def runner_path(engine: str) -> Path:
     return BIN_DIR / f"rf_runner_{engine}"
 
 
+def report_variant(
+    engines: tuple[str, ...] | list[str],
+    threads: int,
+    default_engines: tuple[str, ...] | list[str],
+) -> str:
+    """Return the output suffix for a full, multi-language, or subset run."""
+    names = tuple(engines)
+    if names == tuple(default_engines):
+        suffix = ""
+    elif names == tuple(ALL_ENGINES):
+        suffix = "_lang"
+    else:
+        slug = "_".join(name.replace("-", "_") for name in names)
+        suffix = f"_subset_{slug}"
+    if threads > 1:
+        suffix += "_mt"
+    return suffix
+
+
 def _find_odin() -> str:
     candidates = [
         os.environ.get("ODIN_BIN"),
@@ -44,6 +63,20 @@ def _find_odin() -> str:
             return candidate
     raise RuntimeError(
         "Odin compiler not found; install it or set ODIN_BIN"
+    )
+
+
+def _find_kova() -> str:
+    candidates = [
+        os.environ.get("KOVA_BIN"),
+        shutil.which("kova"),
+        str(Path.home() / ".local" / "bin" / "kova"),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    raise RuntimeError(
+        "Kova compiler not found; install it or set KOVA_BIN"
     )
 
 
@@ -98,6 +131,18 @@ def build_native(engine: str) -> None:
             ],
             ROOT,
         )
+    elif engine == "kova":
+        compiler = _find_kova()
+        _run_build(
+            [
+                compiler,
+                "build",
+                "--release",
+                f"--out-dir={BIN_DIR}",
+                str(ROOT / "benchmarks" / "native" / "kova_rf"),
+            ],
+            ROOT,
+        )
     else:
         raise ValueError(f"unknown native engine: {engine}")
 
@@ -110,6 +155,9 @@ def native_version(engine: str) -> str:
         return _command([compiler, "version"]) or "unknown"
     if engine == "odin":
         compiler = _find_odin()
+        return _command([compiler, "version"]) or "unknown"
+    if engine == "kova":
+        compiler = _find_kova()
         return _command([compiler, "version"]) or "unknown"
     raise ValueError(f"unknown native engine: {engine}")
 

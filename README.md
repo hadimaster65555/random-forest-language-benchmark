@@ -8,7 +8,7 @@ The project includes:
 - A native benchmark runner.
 - Correctness tests.
 - A reproducible comparison against Python scikit-learn and R `ranger`.
-- Native V, Rust, and Odin runners for multi-language benchmarking.
+- Native Rust, V, Odin, and Kova runners for multi-language benchmarking.
 - A project Blood language skill.
 
 The project pins Blood compiler **0.0.23** in `package.blood`.
@@ -21,7 +21,7 @@ The project pins Blood compiler **0.0.23** in `package.blood`.
 | `main.blood` | Native benchmark runner with TSV and binary float64 input |
 | `forest_tests.blood` | 13 library tests |
 | `benchmarks/` | Data preparation, engine runners, and comparison scripts |
-| `benchmarks/native/` | Native Rust, V, and Odin random forest runners |
+| `benchmarks/native/` | Native Rust, V, Odin, and Kova random forest runners |
 | `data/` | UCI CSV files and data notes |
 | `results/latest/` | Main comparison, single-thread |
 | `results/latest_mt/` | Main comparison, 8 threads |
@@ -44,7 +44,7 @@ The project pins Blood compiler **0.0.23** in `package.blood`.
 ~/.blood/bin/blood build --release -o bin/blood_forest_runner
 ```
 
-All 13 tests pass. `blood check`, `blood lint`, and the release build are clean.
+All 13 Blood tests pass. `blood check`, `blood lint`, and the release build are clean. The Kova runner package has two passing tests (`kova test benchmarks/native/kova_rf`).
 
 Native language runners can be built with:
 
@@ -57,6 +57,8 @@ v -prod -cflags '-ffp-contract=off' \
 
 ~/.local/share/odin/odin build benchmarks/native/odin_rf \
   -o:speed -out:bin/rf_runner_odin
+
+~/.local/bin/kova build --release --out-dir=bin benchmarks/native/kova_rf
 ```
 
 ### Use the library
@@ -183,7 +185,7 @@ The 13 tests cover:
 - prediction shape and finiteness validation
 - parallel forest reproducibility and output shape
 
-The benchmark harness also checks two tie-free single-tree fixtures. Blood, scikit-learn, and ranger must agree exactly on those fixtures. Real-data single trees are reported as agreement because equal-quality splits can be chosen in different orders. The native V, Rust, and Odin ports match Blood exactly on the parity fixtures and on the checked classification/regression runs, in both single-thread and 8-thread modes.
+The benchmark harness also checks two tie-free single-tree fixtures. Blood, scikit-learn, and ranger must agree exactly on those fixtures. Real-data single trees are reported as agreement because equal-quality splits can be chosen in different orders. The native Rust, V, Odin, and Kova ports match Blood exactly on the parity fixtures, on the checked classification/regression runs, and on the scaling runs, in both single-thread and 8-thread modes. Kova also reproduces Blood's TSV out-of-bag values and counts.
 
 ## Benchmark setup
 
@@ -199,9 +201,27 @@ The benchmark harness also checks two tie-free single-tree fixtures. Blood, scik
 | NumPy | 2.5.5 |
 | R | 4.6.1 |
 | ranger | 0.18.0 |
-| Rust | rustc 1.103.0-nightly (087137af9 2026-12-26) |
+| Rust | rustc 1.103.0-nightly (087137af9 2026-12-26), Cargo 1.103.0-nightly |
 | V | 0.5.2 |
 | Odin | dev-2026-12-nightly:0cb00f8 |
+| Kova | 0.2.0 (commit d5fbf30f0f47) |
+
+Native build flags:
+
+- Rust: `cargo build --release`
+- V: `v -prod -cflags '-ffp-contract=off'`
+- Odin: `odin build -o:speed`
+- Kova: `kova build --release` with runtime checks enabled
+
+The native Rust, V, Odin, and Kova runners implement the same exact CART forest, SplitMix64 draws, feature-order shuffling, midpoint thresholds, and parallel per-tree seeds as Blood. They match Blood exactly on the tie-free fixtures, checked main experiments, and all four scaling sizes in both worker modes. Kova also writes TSV out-of-bag values and counts matching Blood.
+
+The native ports were optimized without changing tree outputs:
+
+- Stable LSD radix sorting on a precomputed order-preserving `u64` key replaces comparator sorting during split search.
+- Tree nodes are packed into 24 bytes (`f64` threshold plus four `u32` fields with a sentinel leaf feature).
+- Observation, temporary radix, count, feature-order, and class-count buffers are reused.
+- Rust and Odin sort equal-key regression groups in place; V and Kova retain a row-sorted regression index.
+- V uses raw-pointer accesses in its inner loops to avoid V's per-element bounds-check helper calls.
 
 ### Datasets
 
@@ -243,361 +263,206 @@ The scaling settings are shallow on purpose. They keep the 1M-row case runnable 
 
 ### Timing and memory rules
 
-- **Fit time** measures only the library fit call after input loading.
-- **Inference time** measures only the prediction call on the test set.
-- Blood and the native V/Rust/Odin runners include input validation inside their timed fit and prediction calls.
+- **Fit time** measures only the library fit call after input loading. Blood and the native runners include input validation inside the timed fit call.
+- **Inference time** measures only the prediction call on the test set; label argmax and metrics are outside the timer. Blood and the native runners include prediction validation inside the timed call.
+- Kova TSV out-of-bag predictions are computed after the prediction call and timed separately; binary scaling runs skip OOB work.
 - **Peak RSS** is whole-process memory from `/usr/bin/time`. It includes the runtime and loaded input data, not just the model.
 - Data loading and parsing are outside fit and predict timers, but inside peak RSS.
-- Results are single runs per cell. There are no confidence intervals.
+- Every main and scaling cell is the **median of 7 trials** with rotated engine order. Minimum and maximum values are in the generated reports and `results.json`; each record also keeps its seven scalar `trial_records`.
 - Single-thread runs use one worker thread for all engines.
 - All-core runs use 8 worker threads for all engines.
 
-## Main comparison: single-thread
+## Main comparison (7 trials)
 
-### Core forests
-
-| Experiment | Engine | Fit (ms) | Predict (ms) | Peak RSS (MiB) |
-|---|---|---:|---:|---:|
-| Wine, 200 trees | Blood | **6.42** | **0.25** | **2.5** |
-| Wine, 200 trees | scikit-learn | 95.21 | 5.07 | 120.0 |
-| Wine, 200 trees | ranger | 9 | 3 | 202.4 |
-| Synthetic classification, 100 trees | Blood | 85.74 | **3.16** | **6.7** |
-| Synthetic classification, 100 trees | scikit-learn | 150.45 | 5.36 | 124.1 |
-| Synthetic classification, 100 trees | ranger | **76** | 9 | 213.6 |
-| Concrete, 200 trees | Blood | 109.22 | **5.85** | **16.8** |
-| Concrete, 200 trees | scikit-learn | 177.09 | 10.78 | 138.1 |
-| Concrete, 200 trees | ranger | **91** | 10 | 225.8 |
-| Synthetic regression, 100 trees | Blood | **117.74** | **5.40** | **14.5** |
-| Synthetic regression, 100 trees | scikit-learn | 149.55 | 7.49 | 134.1 |
-| Synthetic regression, 100 trees | ranger | 126 | 9 | 225.7 |
-
-### Test-set quality
-
-| Experiment | Metric | Blood | scikit-learn | ranger |
-|---|---|---:|---:|---:|
-| Wine | Accuracy | 1.0000 | 1.0000 | 1.0000 |
-| Wine | Log loss | 0.1317 | 0.1350 | 0.1375 |
-| Synthetic classification | Accuracy | 0.8875 | 0.8925 | 0.8925 |
-| Synthetic classification | Log loss | 0.3835 | 0.3616 | 0.3650 |
-| Concrete | RMSE | 5.379 | 5.350 | 5.275 |
-| Concrete | R² | 0.8932 | 0.8943 | 0.8973 |
-| Synthetic regression | RMSE | 32.340 | 32.543 | 31.491 |
-| Synthetic regression | R² | 0.9052 | 0.9040 | 0.9101 |
-
-Quality is close across engines. Differences come from different random streams and from equally good splits that can be chosen in different orders.
-
-### Tree-count scaling on synthetic classification
-
-| Trees | Engine | Fit (ms) | Predict (ms) | Peak RSS (MiB) |
-|---:|---|---:|---:|---:|
-| 10 | Blood | **8.57** | **0.27** | **3.7** |
-| 10 | scikit-learn | 16.73 | 0.68 | 119.5 |
-| 10 | ranger | 12 | 2 | 201.6 |
-| 50 | Blood | 42.98 | **1.51** | **5.0** |
-| 50 | scikit-learn | 76.84 | 2.79 | 121.0 |
-| 50 | ranger | **41** | 6 | 207.2 |
-
-### Main single-thread findings
-
-- Blood has the lowest peak RSS in every main comparison experiment.
-- Blood is fastest on prediction in every main comparison experiment.
-- Blood is fastest on fit for Wine and synthetic regression.
-- ranger is slightly faster on fit for synthetic classification and Concrete.
-- scikit-learn is slower than Blood on fit in all four core forests.
-- Test-set quality is close across all three engines.
-
-## Large-data scaling: single-thread
-
-### Fit time (seconds, lower is better)
-
-| Training rows | Input feature file (MiB) | Blood | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|
-| 10,000 | 7.6 | **0.009** | 0.026 | 0.083 |
-| 100,000 | 76.3 | **0.141** | 0.412 | 1.130 |
-| 500,000 | 381.5 | **0.890** | 2.704 | 6.233 |
-| 1,000,000 | 762.9 | **2.017** | 6.368 | 15.906 |
-
-### Inference time on the shared 100,000-row test set (ms, lower is better)
-
-| Training rows | Blood | scikit-learn | ranger |
-|---:|---:|---:|---:|
-| 10,000 | **33.93** | 34.17 | 952 |
-| 100,000 | **33.00** | 44.60 | 906 |
-| 500,000 | **28.74** | 50.14 | 953 |
-| 1,000,000 | **28.86** | 46.23 | 938 |
-
-### Peak process RSS (MiB, lower is better)
-
-| Training rows | Blood | scikit-learn | ranger |
-|---:|---:|---:|---:|
-| 10,000 | **97.3** | 280.5 | 651.7 |
-| 100,000 | **167.4** | 351.8 | 802.0 |
-| 500,000 | **476.6** | 883.8 | 1973.7 |
-| 1,000,000 | **879.4** | 1498.7 | 2202.6 |
-
-### Single-thread scaling findings
-
-- Blood is fastest on fit at every training size.
-- Blood is fastest on inference at every training size.
-- Blood has the lowest peak RSS at every training size.
-- At 1M rows, Blood fits in **2.02 s**, compared with **6.37 s** for scikit-learn and **15.91 s** for ranger.
-- At 1M rows, Blood predicts 100K test rows in **28.86 ms**, compared with **46.23 ms** for scikit-learn and **938 ms** for ranger.
-- At 1M rows, Blood peak RSS is **879.4 MiB**. The input feature matrix alone is 762.9 MiB.
-- Held-out accuracy at 1M rows is about **0.77** for all three engines.
-
-## All-core results: 8 threads
-
-The benchmark harness sets the same worker count for all engines:
-
-- Blood: `BLOOD_THREADS` and the runner thread argument
-- scikit-learn: `n_jobs`
-- ranger: `num.threads`
-
-### Scaling: fit time (seconds, lower is better)
-
-| Training rows | Blood | scikit-learn | ranger |
-|---:|---:|---:|---:|
-| 10,000 | **0.003** | 0.035 | 0.074 |
-| 100,000 | **0.042** | 0.131 | 0.949 |
-| 500,000 | **0.290** | 0.757 | 5.051 |
-| 1,000,000 | **0.694** | 1.703 | 12.977 |
-
-### Scaling: inference time on the shared 100K-row test set (ms, lower is better)
-
-| Training rows | Blood | scikit-learn | ranger |
-|---:|---:|---:|---:|
-| 10,000 | **14.62** | 19.45 | 979 |
-| 100,000 | **14.88** | 23.32 | 942 |
-| 500,000 | **14.24** | 23.41 | 959 |
-| 1,000,000 | **16.33** | 27.71 | 961 |
-
-### Scaling: peak process RSS (MiB, lower is better)
-
-| Training rows | Blood | scikit-learn | ranger |
-|---:|---:|---:|---:|
-| 10,000 | **101.3** | 288.3 | 650.3 |
-| 100,000 | **173.8** | 390.1 | 817.5 |
-| 500,000 | **504.2** | 1049.8 | 2602.7 |
-| 1,000,000 | **928.9** | 1900.4 | 2436.2 |
-
-### All-core scaling findings
-
-- Blood is fastest on fit at every training size.
-- Blood is fastest on inference at every training size.
-- Blood has the lowest peak RSS at every training size.
-- At 1M rows, Blood fits in **0.694 s**, compared with **1.703 s** for scikit-learn and **12.977 s** for ranger.
-- At 1M rows, Blood predicts 100K test rows in **16.33 ms**, compared with **27.71 ms** for scikit-learn and **961 ms** for ranger.
-- At 1M rows, Blood peak RSS is **928.9 MiB**.
-
-### Effect of using 8 threads for Blood
-
-At 1M rows:
-
-| Metric | 1 thread | 8 threads | Change |
-|---|---:|---:|---:|
-| Fit time | 2.017 s | 0.694 s | about 2.9× faster |
-| Inference time | 28.86 ms | 16.33 ms | about 1.8× faster |
-| Peak RSS | 879.4 MiB | 928.9 MiB | about 6% more memory |
-
-Parallel Blood uses deterministic per-tree seeds derived from the configured seed and tree index. Results are reproducible across runs, but they differ slightly from the single-thread RNG stream. Held-out quality remains close.
-
-### Main comparison: 8 threads
+### Core forests: single-thread median
 
 | Experiment | Engine | Fit (ms) | Predict (ms) | Peak RSS (MiB) |
 |---|---|---:|---:|---:|
-| Wine, 200 trees | Blood | **1.58** | **0.27** | **3.8** |
-| Wine, 200 trees | scikit-learn | 130.20 | 16.41 | 120.7 |
-| Wine, 200 trees | ranger | 6 | 3 | 202.5 |
-| Synthetic classification, 100 trees | Blood | **17.12** | **3.22** | **9.2** |
-| Synthetic classification, 100 trees | scikit-learn | 88.60 | 16.43 | 125.4 |
-| Synthetic classification, 100 trees | ranger | 25 | 5 | 214.0 |
-| Concrete, 200 trees | Blood | **20.27** | 6.23 | **20.0** |
-| Concrete, 200 trees | scikit-learn | 117.37 | 14.18 | 139.1 |
-| Concrete, 200 trees | ranger | 28 | **4** | 225.7 |
-| Synthetic regression, 100 trees | Blood | **24.39** | 5.44 | **18.9** |
-| Synthetic regression, 100 trees | scikit-learn | 69.04 | 16.49 | 136.6 |
-| Synthetic regression, 100 trees | ranger | 34 | **5** | 228.5 |
+| Wine, 200 trees | Blood | 6.61 | **0.26** | 2.6 |
+| Wine, 200 trees | scikit-learn | 96.60 | 5.10 | 120.0 |
+| Wine, 200 trees | ranger | 9.00 | 3.00 | 202.4 |
+| Wine, 200 trees | Rust | **5.70** | **0.26** | **2.0** |
+| Wine, 200 trees | V | 14.67 | 0.29 | 3.8 |
+| Wine, 200 trees | Odin | 6.15 | **0.26** | 2.4 |
+| Wine, 200 trees | Kova | 8.75 | 0.29 | 2.4 |
+| Synthetic classification, 100 trees | Blood | 86.31 | 3.20 | 6.9 |
+| Synthetic classification, 100 trees | scikit-learn | 152.16 | 5.39 | 123.9 |
+| Synthetic classification, 100 trees | ranger | 77.00 | 9.00 | 213.6 |
+| Synthetic classification, 100 trees | Rust | **76.47** | 3.23 | **4.1** |
+| Synthetic classification, 100 trees | V | 218.17 | 3.48 | 8.4 |
+| Synthetic classification, 100 trees | Odin | 92.65 | **3.03** | 6.3 |
+| Synthetic classification, 100 trees | Kova | 123.12 | 3.46 | 4.8 |
+| Concrete, 200 trees | Blood | 110.05 | 6.16 | 17.0 |
+| Concrete, 200 trees | scikit-learn | 178.68 | 10.79 | 138.2 |
+| Concrete, 200 trees | ranger | **91.00** | 11.00 | 226.8 |
+| Concrete, 200 trees | Rust | 116.96 | **5.51** | **8.5** |
+| Concrete, 200 trees | V | 311.81 | 6.07 | 20.1 |
+| Concrete, 200 trees | Odin | 126.18 | 5.54 | 41.4 |
+| Concrete, 200 trees | Kova | 154.09 | 6.21 | 9.2 |
+| Synthetic regression, 100 trees | Blood | 119.16 | 5.38 | 14.7 |
+| Synthetic regression, 100 trees | scikit-learn | 149.99 | 7.46 | 134.2 |
+| Synthetic regression, 100 trees | ranger | 127.00 | 9.00 | 226.0 |
+| Synthetic regression, 100 trees | Rust | **103.58** | 4.98 | **8.4** |
+| Synthetic regression, 100 trees | V | 288.15 | 5.37 | 16.5 |
+| Synthetic regression, 100 trees | Odin | 125.91 | **4.65** | 38.4 |
+| Synthetic regression, 100 trees | Kova | 154.47 | 5.50 | 9.3 |
 
-All-core main findings:
+### Core forests: 8-thread median
 
-- Blood is fastest on fit for all four core forests.
-- Blood is fastest on prediction for Wine and synthetic classification.
-- Blood and ranger are close on prediction for Concrete and synthetic regression.
-- Blood has the lowest peak RSS in all four experiments.
-- scikit-learn prediction is slower on small test sets with 8 workers because parallel overhead is larger than the work.
+| Experiment | Engine | Fit (ms) | Predict (ms) | Peak RSS (MiB) |
+|---|---|---:|---:|---:|
+| Wine, 200 trees | Blood | 1.61 | **0.26** | 3.8 |
+| Wine, 200 trees | scikit-learn | 121.79 | 16.31 | 120.6 |
+| Wine, 200 trees | ranger | 6.00 | 3.00 | 202.5 |
+| Wine, 200 trees | Rust | **1.47** | **0.26** | **2.4** |
+| Wine, 200 trees | V | 5.20 | 0.29 | 6.7 |
+| Wine, 200 trees | Odin | 1.63 | 0.27 | 7.9 |
+| Wine, 200 trees | Kova | 1.89 | 0.32 | 5.5 |
+| Synthetic classification, 100 trees | Blood | 18.71 | 3.16 | 9.1 |
+| Synthetic classification, 100 trees | scikit-learn | 91.49 | 16.32 | 125.5 |
+| Synthetic classification, 100 trees | ranger | 24.00 | 5.00 | 213.8 |
+| Synthetic classification, 100 trees | Rust | **16.74** | 3.24 | **4.9** |
+| Synthetic classification, 100 trees | V | 43.53 | 3.56 | 10.7 |
+| Synthetic classification, 100 trees | Odin | 20.61 | **3.00** | 14.7 |
+| Synthetic classification, 100 trees | Kova | 23.94 | 3.50 | 11.1 |
+| Concrete, 200 trees | Blood | **25.05** | 6.18 | 19.7 |
+| Concrete, 200 trees | scikit-learn | 111.34 | 15.35 | 139.2 |
+| Concrete, 200 trees | ranger | 28.00 | **5.00** | 225.8 |
+| Concrete, 200 trees | Rust | 26.07 | 5.59 | **9.6** |
+| Concrete, 200 trees | V | 71.17 | 6.15 | 21.7 |
+| Concrete, 200 trees | Odin | 25.21 | 5.37 | 53.9 |
+| Concrete, 200 trees | Kova | 30.29 | 6.21 | 16.8 |
+| Synthetic regression, 100 trees | Blood | 26.65 | 5.25 | 18.9 |
+| Synthetic regression, 100 trees | scikit-learn | 72.94 | 16.45 | 136.6 |
+| Synthetic regression, 100 trees | ranger | 34.00 | **4.00** | 227.1 |
+| Synthetic regression, 100 trees | Rust | **21.76** | 4.96 | **10.0** |
+| Synthetic regression, 100 trees | V | 62.96 | 5.37 | 17.5 |
+| Synthetic regression, 100 trees | Odin | 26.63 | 4.65 | 47.0 |
+| Synthetic regression, 100 trees | Kova | 29.75 | 5.56 | 18.7 |
 
-## Multi-language comparison: V, Rust, and Odin
+Blood, Rust, V, Odin, and Kova have identical predictions and quality metrics within each worker mode. scikit-learn and ranger use independent RNG streams, so their quality differs slightly. ranger's elapsed timer has millisecond resolution, which explains its rounded short prediction times.
 
-Native V, Rust, and Odin runners port the same exact forest algorithm as Blood: same SplitMix64 bootstrap draws, feature shuffles, split rules, tie-breaking, thresholds, and parallel per-tree seeds. They match Blood exactly on the parity fixtures and on the checked classification and regression runs, in both single-thread and 8-thread modes.
+## Large-data scaling (7 trials)
 
-Toolchains and build flags:
+### Single-thread fit time (seconds, lower is better)
 
-- Rust: rustc 1.103.0-nightly, `cargo build --release`
-- V: V 0.5.2, `v -prod -cflags '-ffp-contract=off'`
-- Odin: dev-2026-12-nightly, `odin build -o:speed`
+| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 0.009 | **0.009** | 0.027 | 0.012 | 0.015 | 0.026 | 0.083 |
+| 100,000 | 0.144 | **0.144** | 0.368 | 0.191 | 0.201 | 0.413 | 1.139 |
+| 500,000 | 0.886 | **0.851** | 1.280 | 1.135 | 1.047 | 2.661 | 6.026 |
+| 1,000,000 | 2.002 | **1.919** | 2.373 | 2.508 | 2.292 | 6.210 | 15.313 |
 
-Scaling results below are medians of **7 trials** with rotated engine order. Minimum and maximum values for each cell are in `results/scaling_lang*/results.json` and the report spread table.
+### Single-thread inference time on the shared 100K-row test set (ms, lower is better)
 
-### Multi-language scaling: 1 thread
+| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 35.47 | 35.31 | 36.80 | 36.89 | 37.20 | **33.65** | 963.00 |
+| 100,000 | 34.70 | **33.07** | 34.24 | 34.59 | 37.00 | 43.73 | 923.00 |
+| 500,000 | 30.53 | **27.61** | 28.59 | 29.90 | 31.97 | 47.38 | 970.00 |
+| 1,000,000 | 29.15 | **26.13** | 27.92 | 27.80 | 30.28 | 46.35 | 950.00 |
 
-**Fit time (seconds, median, lower is better)**
+### Single-thread peak process RSS (MiB, lower is better)
 
-| Training rows | Blood | Rust | V | Odin | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 0.010 | **0.009** | 0.034 | 0.014 | 0.027 | 0.085 |
-| 100,000 | **0.148** | 0.166 | 0.664 | 0.213 | 0.418 | 1.160 |
-| 500,000 | **0.960** | 1.098 | 4.495 | 1.417 | 3.004 | 7.652 |
-| 1,000,000 | **2.147** | 2.467 | 9.794 | 3.204 | 6.661 | 18.013 |
+| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 97.5 | **93.4** | 129.2 | 97.8 | 95.0 | 280.4 | 651.7 |
+| 100,000 | 167.6 | **163.5** | 223.2 | 168.5 | 165.9 | 351.6 | 802.0 |
+| 500,000 | 476.8 | **474.9** | 609.3 | 484.0 | 477.9 | 883.8 | 2285.0 |
+| 1,000,000 | 879.5 | **868.7** | 1087.8 | 878.4 | 869.4 | 1498.6 | 2408.8 |
 
-**Inference time on the shared 100K-row test set (ms, median, lower is better)**
+### 8-thread fit time (seconds, lower is better)
 
-| Training rows | Blood | Rust | V | Odin | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 36.23 | 35.05 | 37.29 | 37.57 | **33.75** | 982 |
-| 100,000 | 35.22 | **34.18** | 36.61 | 36.21 | 43.91 | 931 |
-| 500,000 | 31.02 | **27.85** | 31.11 | 31.88 | 49.12 | 1047 |
-| 1,000,000 | 29.33 | **26.73** | 30.75 | 30.49 | 65.00 | 975 |
+| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 0.003 | **0.003** | 0.006 | 0.004 | 0.004 | 0.024 | 0.074 |
+| 100,000 | 0.044 | **0.041** | 0.078 | 0.052 | 0.055 | 0.124 | 0.952 |
+| 500,000 | 0.303 | **0.279** | 0.365 | 0.394 | 0.363 | 0.871 | 5.142 |
+| 1,000,000 | 0.746 | **0.738** | 0.859 | 0.952 | 0.900 | 2.148 | 12.842 |
 
-**Peak process RSS (MiB, median, lower is better)**
+### 8-thread inference time on the shared 100K-row test set (ms, lower is better)
 
-| Training rows | Blood | Rust | V | Odin | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 97.5 | **93.4** | 129.2 | 98.5 | 280.4 | 651.8 |
-| 100,000 | 167.7 | **163.6** | 223.5 | 177.2 | 351.6 | 802.0 |
-| 500,000 | 477.1 | **475.0** | 611.0 | 518.3 | 883.9 | 1675.0 |
-| 1,000,000 | 879.9 | **864.1** | 1090.2 | 939.9 | 1426.3 | 2171.5 |
+| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 14.73 | 12.76 | 12.53 | 16.17 | **11.14** | 24.42 | 989.00 |
+| 100,000 | 16.12 | 15.41 | 13.15 | 15.55 | **12.82** | 23.11 | 939.00 |
+| 500,000 | 20.85 | **14.54** | 16.71 | 24.51 | 18.19 | 26.32 | 974.00 |
+| 1,000,000 | 23.50 | **17.54** | 18.57 | 24.15 | 21.13 | 27.23 | 968.00 |
 
-### Multi-language scaling: 8 threads
+### 8-thread peak process RSS (MiB, lower is better)
 
-**Fit time (seconds, median, lower is better)**
+| Training rows | Blood | Rust | V | Odin | Kova | scikit-learn | ranger |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 101.3 | **95.1** | 129.4 | 98.3 | 100.6 | 288.7 | 650.3 |
+| 100,000 | 173.7 | **165.6** | 224.2 | 171.5 | 176.5 | 390.5 | 812.9 |
+| 500,000 | 503.5 | **493.0** | 610.2 | 500.8 | 505.5 | 1062.5 | 2242.8 |
+| 1,000,000 | 932.0 | **904.4** | 1088.5 | 910.9 | 916.3 | 1863.5 | 2414.0 |
 
-| Training rows | Blood | Rust | V | Odin | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | **0.003** | **0.003** | 0.008 | 0.004 | 0.023 | 0.075 |
-| 100,000 | 0.045 | **0.042** | 0.154 | 0.055 | 0.126 | 0.975 |
-| 500,000 | **0.296** | 0.306 | 0.951 | 0.382 | 0.778 | 5.980 |
-| 1,000,000 | 0.774 | **0.616** | 2.073 | 0.921 | 1.946 | 12.696 |
+### Effect of 8 workers at 1M rows
 
-**Inference time on the shared 100K-row test set (ms, median, lower is better)**
+| Engine | Fit 1→8 threads (s) | Fit speedup | Inference 1→8 threads (ms) | Inference speedup | Peak RSS change |
+|---|---:|---:|---:|---:|---:|
+| Blood | 2.002 → 0.746 | 2.68× | 29.15 → 23.50 | 1.24× | +6.0% |
+| Rust | 1.919 → 0.738 | 2.60× | 26.13 → 17.54 | 1.49× | +4.1% |
+| V | 2.373 → 0.859 | 2.76× | 27.92 → 18.57 | 1.50× | +0.1% |
+| Odin | 2.508 → 0.952 | 2.63× | 27.80 → 24.15 | 1.15× | +3.7% |
+| Kova | 2.292 → 0.900 | 2.55× | 30.28 → 21.13 | 1.43× | +5.4% |
+| scikit-learn | 6.210 → 2.148 | 2.89× | 46.35 → 27.23 | 1.70× | +24.3% |
+| ranger | 15.313 → 12.842 | 1.19× | 950.00 → 968.00 | 0.98× | +0.2% |
 
-| Training rows | Blood | Rust | V | Odin | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 16.23 | **10.43** | 13.05 | 16.30 | 23.35 | 1019 |
-| 100,000 | 15.90 | **10.99** | 14.65 | 16.58 | 22.71 | 951 |
-| 500,000 | 15.29 | **10.29** | 13.09 | 15.71 | 22.19 | 991 |
-| 1,000,000 | 15.93 | **9.17** | 12.65 | 15.45 | 45.06 | 986 |
+### Multi-language findings after optimization
 
-**Peak process RSS (MiB, median, lower is better)**
+- **Rust** is fastest or tied to displayed precision on every single-thread scaling fit, at **1.919 s** at 1M rows versus Blood's 2.002 s. It also has the lowest peak RSS in every scaling cell and is fastest on single-thread inference from 100K rows upward.
+- **Blood** remains very close behind Rust on fit and memory. It is fastest on 8-thread main fit for Concrete at **25.05 ms**.
+- **Kova** improved dramatically: 1M-row fit is now **2.292 s** single-thread (down from 4.213 s before optimization) and **0.900 s** with 8 workers. It has the fastest 8-thread inference at 10K and 100K rows and peak RSS close to Blood and Rust.
+- **V** improved the most: 1M-row fit dropped from 9.467 s to **2.373 s** single-thread and from 2.028 s to **0.859 s** with 8 workers. It is now competitive with the other native ports on fit and inference.
+- **Odin** lands at **2.508 s** single-thread and **0.952 s** with 8 workers at 1M rows, with single-thread inference close to Rust.
+- **scikit-learn** is fastest on single-thread inference at 10K rows, but uses more memory than the native implementations and is slower on large-data fit.
+- **ranger** remains the slowest large-data engine on this machine, and its prediction timer has millisecond resolution.
+- Parallelism at 1M rows improves Blood fit by **2.68×**, Rust by **2.60×**, V by **2.76×**, Odin by **2.63×**, and Kova by **2.55×**.
+- At 1M rows, the input feature matrix is 762.9 MiB. Peak RSS is **879.5–932.0 MiB** for Blood, **868.7–904.4 MiB** for Rust, **1087.8–1088.5 MiB** for V, **878.4–910.9 MiB** for Odin, and **869.4–916.3 MiB** for Kova across the two worker modes.
 
-| Training rows | Blood | Rust | V | Odin | scikit-learn | ranger |
-|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 101.4 | **94.8** | 129.3 | 98.6 | 286.5 | 650.3 |
-| 100,000 | 174.2 | **164.7** | 225.2 | 178.1 | 390.1 | 796.9 |
-| 500,000 | 502.5 | **480.6** | 621.6 | 523.6 | 1065.2 | 1528.9 |
-| 1,000,000 | 931.6 | **879.0** | 1109.9 | 950.7 | 1578.7 | 2122.2 |
+## Reports and reproduction
 
-### Multi-language findings
+Generated reports:
 
-- **Blood** is fastest on single-thread scaling fit from 100K rows upward; Rust is fastest at 10K rows by a small margin. Blood stays competitive with Rust and Odin on inference and memory.
-- **Rust** is the strongest overall native port in the 8-thread scaling runs: fastest fit at 100K and 1M rows, fastest inference at every size, and lowest peak RSS at every size.
-- **Odin** is close to Blood and Rust in fit time and memory. Its 8-thread inference is competitive with Blood and slower than Rust.
-- **V** is the slowest fit implementation in these runs: 9.79 s single-thread and 2.07 s with 8 threads at 1M rows. Its inference time and memory are closer to the other native ports.
-- All four native implementations (Blood, Rust, V, Odin) produce identical predictions and quality metrics where the same RNG stream and algorithm are used.
-- V is especially sensitive to floating-point contraction in the regression path; `-ffp-contract=off` is required for exact Blood parity.
+- [results/latest_lang/report.md](results/latest_lang/report.md) — main comparison, 1 thread, 7 trials
+- [results/latest_lang_mt/report.md](results/latest_lang_mt/report.md) — main comparison, 8 threads, 7 trials
+- [results/scaling_lang/report.md](results/scaling_lang/report.md) — scaling, 1 thread, 7 trials
+- [results/scaling_lang_mt/report.md](results/scaling_lang_mt/report.md) — scaling, 8 threads, 7 trials
+- [results/latest/report.md](results/latest/report.md), [results/latest_mt/report.md](results/latest_mt/report.md) — default three-engine comparison
+- [results/scaling/report.md](results/scaling/report.md), [results/scaling_mt/report.md](results/scaling_mt/report.md) — default three-engine scaling
 
-### Multi-language main comparison
+Each report has a matching `summary.csv` and `results.json`. Raw outputs and process logs are under `benchmarks/work/`.
 
-**Fit time (ms, single-thread, lower is better)**
-
-| Experiment | Blood | Rust | V | Odin | scikit-learn | ranger |
-|---|---:|---:|---:|---:|---:|---:|
-| Wine, 200 trees | 6.62 | **6.04** | 17.92 | 6.76 | 97.82 | 9 |
-| Synthetic classification, 100 trees | 86.71 | **80.05** | 267.27 | 107.56 | 153.59 | 83 |
-| Concrete, 200 trees | 110.43 | 117.63 | 363.03 | 132.35 | 178.94 | **91** |
-| Synthetic regression, 100 trees | 119.76 | **110.61** | 314.80 | 136.42 | 150.48 | 127 |
-
-**Fit time (ms, 8 threads, lower is better)**
-
-| Experiment | Blood | Rust | V | Odin | scikit-learn | ranger |
-|---|---:|---:|---:|---:|---:|---:|
-| Wine, 200 trees | 1.73 | **1.49** | 5.81 | 1.67 | 121.37 | 6 |
-| Synthetic classification, 100 trees | 19.87 | **16.64** | 59.31 | 26.43 | 95.96 | 23 |
-| Concrete, 200 trees | **24.88** | 24.89 | 77.62 | 28.44 | 107.42 | 26 |
-| Synthetic regression, 100 trees | **26.43** | 26.70 | 67.80 | 30.49 | 77.56 | 36 |
-
-Prediction times on these small test sets are all under 0.4 ms for Wine and about 3–9 ms for the larger synthetic/Concrete sets. Blood, Rust, V, and Odin have nearly identical prediction times because they use the same tree structures and row traversal; scikit-learn and ranger include their own prediction overhead.
-
-## Summary of findings
-
-- Against scikit-learn and ranger, Blood is fastest on large-data fit and inference with one thread and with 8 threads.
-- Across all six engines on single-thread scaling, Blood is fastest on fit from 100K rows upward; Rust is fastest at 10K rows by a small margin.
-- Rust is the strongest native port in the 8-thread scaling runs: fastest fit at 100K and 1M rows, fastest inference at every size, and lowest peak RSS at every size.
-- Blood uses less memory than scikit-learn and ranger in every scaling run. Rust uses slightly less than Blood; V uses more.
-- At 1M rows, Blood peak RSS is 879.9 MiB with one thread and 931.6 MiB with 8 threads, against a 762.9 MiB feature matrix.
-- On small single-thread datasets, ranger is slightly faster than Blood on fit for synthetic classification and Concrete, but Rust is fastest overall for Wine, synthetic classification, and synthetic regression. ranger is fastest overall on Concrete.
-- With 8 threads, Blood is fastest on fit for Concrete and synthetic regression; Rust is fastest for Wine and synthetic classification.
-- Test-set quality is close across Blood, scikit-learn, and ranger. Blood, Rust, V, and Odin produce identical predictions and quality metrics when given the same algorithm and RNG stream.
-- Parallelism gives Blood a large speedup at 1M rows: about 2.9× faster fit and 1.8× faster inference, with about 6% more peak memory.
-- Single-thread Blood results match the pre-optimization implementation exactly on the checked datasets.
-- V is the slowest native fit implementation in these benchmarks. Odin is close to Blood and Rust in fit time and memory.
-
-## Reproduce the benchmarks
+Reproduce the seven-engine runs:
 
 ```sh
 uv sync --python 3.12
 
-# Main comparison, single-thread
-uv run python -m benchmarks.run_benchmarks
+# Main comparison, 7 trials
+uv run python -m benchmarks.run_benchmarks --threads 1 --trials 7 \
+  --engines blood,scikit-learn,ranger,rust,v,odin,kova
+uv run python -m benchmarks.run_benchmarks --threads 8 --trials 7 \
+  --engines blood,scikit-learn,ranger,rust,v,odin,kova
 
-# Main comparison, 8 threads
-uv run python -m benchmarks.run_benchmarks --threads 8
-
-# 100-column scaling, single-thread
-uv run python -m benchmarks.run_scaling --force-data
-
-# 100-column scaling, 8 threads
-uv run python -m benchmarks.run_scaling --force-data --threads 8
-
-# Multi-language main comparison, single-thread
-uv run python -m benchmarks.run_benchmarks \
-  --engines blood,scikit-learn,ranger,rust,v,odin
-
-# Multi-language main comparison, 8 threads
-uv run python -m benchmarks.run_benchmarks --threads 8 \
-  --engines blood,scikit-learn,ranger,rust,v,odin
-
-# Multi-language scaling, 7 trials, single-thread
+# 100-column scaling, 7 trials
 uv run python -m benchmarks.run_scaling --threads 1 --trials 7 \
-  --engines blood,scikit-learn,ranger,rust,v,odin
-
-# Multi-language scaling, 7 trials, 8 threads
+  --engines blood,scikit-learn,ranger,rust,v,odin,kova
 uv run python -m benchmarks.run_scaling --threads 8 --trials 7 \
-  --engines blood,scikit-learn,ranger,rust,v,odin
+  --engines blood,scikit-learn,ranger,rust,v,odin,kova
 ```
 
-Use `--skip-build` to reuse the existing release runner. Native runners are built by `benchmarks/native_runners.py` unless `--skip-build` is passed.
-
-Outputs:
-
-- `results/latest/report.md`, `summary.csv`, `results.json`
-- `results/latest_mt/report.md`, `summary.csv`, `results.json`
-- `results/scaling/report.md`, `summary.csv`, `results.json`
-- `results/scaling_mt/report.md`, `summary.csv`, `results.json`
-- `results/latest_lang/report.md`, `summary.csv`, `results.json`
-- `results/latest_lang_mt/report.md`, `summary.csv`, `results.json`
-- `results/scaling_lang/report.md`, `summary.csv`, `results.json`
-- `results/scaling_lang_mt/report.md`, `summary.csv`, `results.json`
-
-Raw per-engine outputs and logs are under `benchmarks/work/`.
+Add `--force-data` to regenerate the ~1.4 GB scaling inputs. Use `--skip-build` to reuse existing binaries. Native runners are built by `benchmarks/native_runners.py` unless `--skip-build` is passed. Subset runs use separate `*_subset_*` directories and do not overwrite the full reports.
 
 ## Caveats
 
-- Main comparison results are single runs. Scaling results are medians of 7 trials with rotated engine order; timings can still move with CPU frequency, cache state, and scheduling noise.
+- Every benchmark cell is a median of 7 trials with rotated engine order; timings can still move with CPU frequency, cache state, and scheduling noise.
 - Peak RSS is whole-process memory. It includes the runtime and loaded input data, not just the model.
 - R's elapsed timer has millisecond resolution, so very short ranger times are rounded.
-- scikit-learn uses float32 copies for tree building internally. Blood, ranger, V, Rust, and Odin use float64.
-- Each library engine has its own random stream. The same seed does not produce the same bootstrap samples or feature draws across library engines. Blood, Rust, V, and Odin port the same RNG and tree logic, so their outputs match exactly.
-- Parallel Blood, Rust, V, and Odin use per-tree seeds, so their predictions differ slightly from single-thread runs.
-- The native ports use comparison sorting for feature observations, while Blood uses a radix-sort path. This is one reason V and Odin fit times differ from Blood even though all four produce the same trees.
+- scikit-learn uses float32 copies for tree building internally. Blood, ranger, Rust, V, Odin, and Kova use float64.
+- Each library engine has its own random stream. Blood, Rust, V, Odin, and Kova use the same SplitMix64 algorithm and produce identical predictions in the matching worker mode. Parallel modes use per-tree seeds, so their predictions differ slightly from single-thread runs.
+- All native ports use stable radix sorting on precomputed keys and compact tree nodes. V additionally uses raw-pointer accesses in hot loops to avoid per-element bounds-check helper calls; Kova keeps runtime checks enabled in release builds. These implementation details affect timing while preserving identical trees.
+- V's regression path requires `-ffp-contract=off` for exact Blood parity.
 - The scaling dataset is synthetic classification only. It does not cover regression, categorical features, missing values, or other thread counts.
 - Rerun on the target machine before using these numbers for deployment decisions.

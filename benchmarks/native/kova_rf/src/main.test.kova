@@ -1,0 +1,15 @@
+import std::testing
+
+test "splitmix sequence matches Blood" {
+    var rng = Rng.seeded(42)
+    testing::expect(rng->next() == 13679457532755275413)
+    testing::expect(rng->next() == 2949826092126892291)
+    testing::expect(rng->next() == 5139283748462763858)
+}
+
+test "float sort keys order signed zeros and values" {
+    testing::expect(f64_sort_key(-1.0) < f64_sort_key(-0.0))
+    testing::expect(f64_sort_key(-0.0) == f64_sort_key(0.0))
+    testing::expect(f64_sort_key(0.0) < f64_sort_key(1.0))
+    testing::expect(threshold_between(1.0, 3.0) == 2.0)
+}

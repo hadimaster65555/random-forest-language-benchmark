@@ -1,0 +1,1690 @@
+import std
+import std::fs
+import std::math
+import std::stderr
+import std::time
+
+const SPLITMIX_GAMMA: u64 = 11400714819323198485
+const RADIX_SIZE: usize = 2048
+const RADIX_MASK: u64 = 2047
+const RADIX_THRESHOLD: usize = 2048
+const LEAF_FEATURE: u32 = 4294967295
+
+enum RunError implements std::Error {
+    Usage,
+    Io,
+    Data,
+    Fit,
+}
+
+struct Config {
+    trees: usize,
+    max_features: usize,
+    max_depth: usize,
+    min_samples_split: usize,
+    min_samples_leaf: usize,
+    bootstrap: bool,
+    sample_fraction: f64,
+    seed: u64,
+    threads: usize,
+}
+
+struct Rng {
+    state: u64,
+}
+
+struct Observation {
+    value: f64,
+    key: u64,
+    row: usize,
+}
+
+struct Node {
+    threshold: f64,
+    feature: u32,
+    left: u32,
+    right: u32,
+    value_offset: u32,
+}
+
+struct Tree {
+    nodes: List<Node>,
+    values: List<f64>,
+}
+
+struct Scratch {
+    observations: List<Observation>,
+    observations_tmp: List<Observation>,
+    radix_counts: List<usize>,
+    feature_order: List<usize>,
+    left_counts: List<u64>,
+    totals: List<u64>,
+}
+
+struct Bag {
+    indices: List<usize>,
+    in_bag: List<u8>,
+}
+
+struct FittedTree {
+    tree: Tree,
+    bag: List<u8>,
+}
+
+struct Forest {
+    trees: List<Tree>,
+    bags: List<List<u8>>,
+    columns: usize,
+    n_classes: usize,
+}
+
+struct RegressionStats {
+    mean: f64,
+    centered_sum: f64,
+    centered_sq: f64,
+}
+
+struct OobPredictions {
+    values: List<f64>,
+    counts: List<u64>,
+}
+
+struct Table {
+    rows: usize,
+    columns: usize,
+    values: List<f64>,
+}
+
+fn min_usize(a: usize, b: usize) usize {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn parse_usize(text: String) usize!RunError {
+    let parsed: ?u64 = u64.parse(text)
+    if parsed == null {
+        return RunError.Usage
+    }
+    return usize(parsed)
+}
+
+fn parse_u64_text(text: String) u64!RunError {
+    let parsed: ?u64 = u64.parse(text)
+    if parsed == null {
+        return RunError.Usage
+    }
+    return parsed
+}
+
+fn parse_f64_text(text: String) f64!RunError {
+    let parsed: ?f64 = f64.parse(text)
+    if parsed == null {
+        return RunError.Usage
+    }
+    if !math::is_finite(parsed) {
+        return RunError.Usage
+    }
+    return parsed
+}
+
+fn parse_max_features(text: String, columns: usize) usize!RunError {
+    if text == "sqrt" {
+        if columns == 0 {
+            return 0
+        }
+        let count: usize = usize(math::floor(math::sqrt(f64(columns))))
+        if count < 1 {
+            return 1
+        }
+        return count
+    }
+    if text == "log2" {
+        if columns == 0 {
+            return 0
+        }
+        let count: usize = usize(math::floor(math::log2(f64(columns))))
+        if count < 1 {
+            return 1
+        }
+        return count
+    }
+    return try parse_usize(text)
+}
+
+fn open_reader(path: String, io: std::Io) fs::FileReader!RunError {
+    let result: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if result.error != null {
+        return RunError.Io
+    }
+    return result
+}
+
+fn read_text_file(path: String, io: std::Io) String!RunError {
+    var reader: fs::FileReader = try open_reader(path, io)
+    let result: String!std::IoError = reader->read_all(1 << 34, io)
+    if result.error != null {
+        return RunError.Io
+    }
+    return result
+}
+
+fn write_text(path: String, text: String, io: std::Io) !RunError {
+    var writer: fs::FileWriter!std::IoError = fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    if writer.error != null {
+        return RunError.Io
+    }
+    let result: !std::IoError = writer->write(text, io)
+    if result.error != null {
+        return RunError.Io
+    }
+    return
+}
+
+fn parse_tsv(path: String, io: std::Io) Table!RunError {
+    let text: String = try read_text_file(path, io)
+    var values = List<f64>.new()
+    var row_count: usize = 0
+    var row_width: usize = 0
+    for line in text.lines() {
+        let trimmed: String = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        var field_count: usize = 0
+        for field in trimmed.split("\t") {
+            let value: ?f64 = f64.parse(field.trim())
+            if value == null {
+                return RunError.Data
+            }
+            if !math::is_finite(value) {
+                return RunError.Data
+            }
+            values->push(value)
+            field_count += 1
+        }
+        if row_count == 0 {
+            row_width = field_count
+        } else if field_count != row_width {
+            return RunError.Data
+        }
+        row_count += 1
+    }
+    if row_count == 0 {
+        return RunError.Data
+    }
+    return Table{ rows: row_count, columns: row_width, values: own values }
+}
+
+fn read_f64s(path: String, io: std::Io) List<f64>!RunError {
+    let reader: fs::FileReader = try open_reader(path, io)
+    let stat_result: fs::Stat!std::IoError = reader.stat(io)
+    if stat_result.error != null {
+        return RunError.Io
+    }
+    let stat: fs::Stat = stat_result
+    let byte_len: u64 = stat.size
+    if byte_len % 8 != 0 {
+        return RunError.Data
+    }
+    let value_count: u64 = byte_len / 8
+    var output = List<f64>.new()
+    output->reserve(usize(value_count))
+    var buffer: [8192]u8 = [8192]u8.filled(0)
+    let chunk_values: u64 = 8192 / 8
+    var offset: u64 = 0
+    for offset < byte_len {
+        let remaining: u64 = (byte_len - offset) / 8
+        let take: u64 = min_u64(chunk_values, remaining)
+        let byte_count: usize = usize(take * 8)
+        let result: !std::IoError = reader.read_exact_at(offset, mut buffer[..<byte_count], io)
+        if result.error != null {
+            return RunError.Io
+        }
+        for index in 0..<usize(take) {
+            let base: usize = index * 8
+            let bits: u64 = (
+                u64(buffer[base])
+                | (u64(buffer[base + 1]) << 8)
+                | (u64(buffer[base + 2]) << 16)
+                | (u64(buffer[base + 3]) << 24)
+                | (u64(buffer[base + 4]) << 32)
+                | (u64(buffer[base + 5]) << 40)
+                | (u64(buffer[base + 6]) << 48)
+                | (u64(buffer[base + 7]) << 56)
+            )
+            output->push(f64.from_bits(bits))
+        }
+        offset += take * 8
+    }
+    return output
+}
+
+fn min_u64(a: u64, b: u64) u64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn write_f64_array(path: String, values: []f64, io: std::Io) !RunError {
+    var text = ""
+    text->reserve(values.len() * 12 + 2)
+    text->append("[")
+    for index in 0..<values.len() {
+        if index > 0 {
+            text->append(",")
+        }
+        text->append("${values[index]}")
+    }
+    text->append("]")
+    try write_text(path, text, io)
+    return
+}
+
+fn write_u64_array(path: String, values: []u64, io: std::Io) !RunError {
+    var text = ""
+    text->reserve(values.len() * 8 + 2)
+    text->append("[")
+    for index in 0..<values.len() {
+        if index > 0 {
+            text->append(",")
+        }
+        text->append("${values[index]}")
+    }
+    text->append("]")
+    try write_text(path, text, io)
+    return
+}
+
+fn write_timing(
+    prefix: String,
+    train_ns: u64,
+    predict_ns: u64,
+    oob_ns: u64,
+    train_rows: usize,
+    test_rows: usize,
+    columns: usize,
+    trees: usize,
+    io: std::Io,
+) !RunError {
+    let text: String = "{\"train_ns\":${train_ns},\"predict_ns\":${predict_ns},\"oob_ns\":${oob_ns},\"train_rows\":${train_rows},\"test_rows\":${test_rows},\"features\":${columns},\"trees\":${trees}}\n"
+    try write_text("${prefix}.timing.json", text, io)
+    return
+}
+
+fn elapsed_ns(start: std::Instant, io: std::Io) u64 {
+    let span: std::Duration = time::monotonic(io) - start
+    let nanos: i64 = span / 1ns
+    return u64(nanos)
+}
+
+fn splitmix_mix(z: u64) u64 {
+    let first: u64 = (z ^ (z >> 30)) *% 13787848793156543929
+    let second: u64 = (first ^ (first >> 27)) *% 10723151780598845931
+    return second ^ (second >> 31)
+}
+
+fn Rng.seeded(seed: u64) Rng {
+    return Rng{ state: seed }
+}
+
+fn (rng: mut Rng)->next() u64 {
+    rng.state = rng.state +% SPLITMIX_GAMMA
+    return splitmix_mix(rng.state)
+}
+
+fn (rng: mut Rng)->below(n: u64) u64 {
+    let skip: u64 = (u64.MAX - n + 1) % n
+    for {
+        let x: u64 = rng->next()
+        if x >= skip {
+            return x % n
+        }
+    }
+}
+
+fn (rng: mut Rng)->shuffle(xs: mut []usize) {
+    var index: usize = xs.len()
+    for index > 1 {
+        let other: usize = usize(rng->below(u64(index)))
+        index -= 1
+        if other != index {
+            xs->swap(index, other)
+        }
+    }
+}
+
+fn f64_sort_key(value: f64) u64 {
+    let bits: u64 = f64.to_bits(value)
+    let magnitude: u64 = bits & 0x7FFF_FFFF_FFFF_FFFF
+    if magnitude == 0 {
+        return 0x8000_0000_0000_0000
+    }
+    if (bits >> 63) != 0 {
+        return ~bits
+    }
+    return bits ^ 0x8000_0000_0000_0000
+}
+
+fn threshold_between(low: f64, high: f64) f64 {
+    return low * 0.5 + high * 0.5
+}
+
+fn leaf_node(value_offset: usize) Node {
+    return Node{
+        threshold: 0.0,
+        feature: LEAF_FEATURE,
+        left: 0,
+        right: 0,
+        value_offset: u32(value_offset),
+    }
+}
+
+fn internal_node(feature: usize, threshold: f64, left: usize, right: usize) Node {
+    return Node{
+        threshold: threshold,
+        feature: u32(feature),
+        left: u32(left),
+        right: u32(right),
+        value_offset: 0,
+    }
+}
+
+fn bootstrap_sample_count(rows: usize, config: Config) usize {
+    if !config.bootstrap {
+        return rows
+    }
+    let scaled: usize = usize(math::floor(f64(rows) * config.sample_fraction))
+    if scaled < 1 {
+        return 1
+    }
+    if scaled > rows {
+        return rows
+    }
+    return scaled
+}
+
+fn draw_bag(rows: usize, config: Config, rng: mut Rng, track_oob: bool) Bag {
+    var in_bag = List<u8>.new()
+    if track_oob {
+        in_bag = List<u8>.filled(rows, 0)
+    }
+    let sample_count: usize = bootstrap_sample_count(rows, config)
+    var indices = List<usize>.new()
+    indices->reserve(sample_count)
+    if config.bootstrap {
+        for _ in 0..<sample_count {
+            let row: usize = usize(rng->below(u64(rows)))
+            indices->push(row)
+            if track_oob {
+                in_bag[row] = 1
+            }
+        }
+    } else {
+        for row in 0..<rows {
+            indices->push(row)
+            if track_oob {
+                in_bag[row] = 1
+            }
+        }
+    }
+    return Bag{ indices: own indices, in_bag: own in_bag }
+}
+
+fn validate_features(features: []f64, rows: usize, columns: usize) !RunError {
+    if rows == 0 || columns == 0 {
+        return RunError.Fit
+    }
+    if features.len() / columns != rows || features.len() % columns != 0 {
+        return RunError.Fit
+    }
+    for value in features {
+        if !math::is_finite(value) {
+            return RunError.Fit
+        }
+    }
+    return
+}
+
+fn (config: Config).validate(columns: usize) !RunError {
+    if config.trees == 0 {
+        return RunError.Fit
+    }
+    if config.max_features > columns {
+        return RunError.Fit
+    }
+    if config.min_samples_leaf == 0 {
+        return RunError.Fit
+    }
+    if config.min_samples_split < 2 {
+        return RunError.Fit
+    }
+    if (
+        !math::is_finite(config.sample_fraction)
+        || config.sample_fraction <= 0.0
+        || config.sample_fraction > 1.0
+    ) {
+        return RunError.Fit
+    }
+    return
+}
+
+fn validate_labels(labels: []u64, rows: usize, n_classes: usize) !RunError {
+    if n_classes < 2 {
+        return RunError.Fit
+    }
+    if labels.len() != rows {
+        return RunError.Fit
+    }
+    var present = List<bool>.filled(n_classes, false)
+    for label in labels {
+        if label >= u64(n_classes) {
+            return RunError.Fit
+        }
+        present[usize(label)] = true
+    }
+    for seen in present {
+        if !seen {
+            return RunError.Fit
+        }
+    }
+    return
+}
+
+fn Tree.new() Tree {
+    return Tree{ nodes: List<Node>.new(), values: List<f64>.new() }
+}
+
+fn Scratch.new(max_samples: usize, columns: usize, n_classes: usize) Scratch {
+    var observations = List<Observation>.new()
+    observations->reserve(max_samples)
+    let observations_tmp = List<Observation>.filled(
+        max_samples,
+        Observation{ value: 0.0, key: 0, row: 0 },
+    )
+    var feature_order = List<usize>.new()
+    feature_order->reserve(columns)
+    return Scratch{
+        observations: own observations,
+        observations_tmp: own observations_tmp,
+        radix_counts: List<usize>.filled(RADIX_SIZE, 0),
+        feature_order: own feature_order,
+        left_counts: List<u64>.filled(n_classes, 0),
+        totals: List<u64>.filled(n_classes, 0),
+    }
+}
+
+fn radix_pass(
+    src: []Observation,
+    dst: mut []Observation,
+    counts: mut []usize,
+    shift: u64,
+    n: usize,
+) {
+    for bucket in 0..<RADIX_SIZE {
+        counts[bucket] = 0
+    }
+    for index in 0..<n {
+        let bucket: usize = usize((src[index].key >> shift) & RADIX_MASK)
+        counts[bucket] += 1
+    }
+    var total: usize = 0
+    for bucket in 0..<RADIX_SIZE {
+        let count: usize = counts[bucket]
+        counts[bucket] = total
+        total += count
+    }
+    for index in 0..<n {
+        let item: Observation = src[index]
+        let bucket: usize = usize((item.key >> shift) & RADIX_MASK)
+        let position: usize = counts[bucket]
+        dst[position] = item
+        counts[bucket] = position + 1
+    }
+}
+
+fn radix_sort_observations(
+    observations: mut List<Observation>,
+    tmp: mut List<Observation>,
+    counts: mut List<usize>,
+) {
+    let n: usize = observations.len()
+    if n < RADIX_THRESHOLD {
+        observations->sort_by(fn(a: Observation, b: Observation) bool {
+            return a.key < b.key
+        })
+        return
+    }
+    radix_pass(observations, mut tmp, mut counts, 0, n)
+    radix_pass(tmp, mut observations, mut counts, 11, n)
+    radix_pass(observations, mut tmp, mut counts, 22, n)
+    radix_pass(tmp, mut observations, mut counts, 33, n)
+    radix_pass(observations, mut tmp, mut counts, 44, n)
+    radix_pass(tmp, mut observations, mut counts, 55, n)
+}
+
+fn (scratch: mut Scratch)->fill_observations(
+    features: []f64,
+    feature: usize,
+    columns: usize,
+    indices: []usize,
+    start: usize,
+    end: usize,
+) {
+    scratch.observations->clear()
+    for index in start..<end {
+        let row: usize = indices[index]
+        let value: f64 = features[row * columns + feature]
+        scratch.observations->push(Observation{ value: value, key: f64_sort_key(value), row: row })
+    }
+    radix_sort_observations(
+        mut scratch.observations,
+        mut scratch.observations_tmp,
+        mut scratch.radix_counts,
+    )
+}
+
+fn (tree: mut Tree)->build_classifier_node(
+    features: []f64,
+    labels: []u64,
+    columns: usize,
+    n_classes: usize,
+    indices: mut List<usize>,
+    start: usize,
+    end: usize,
+    depth: usize,
+    config: Config,
+    rng: mut Rng,
+    scratch: mut Scratch,
+) usize {
+    let samples: usize = end - start
+    for class_index in 0..<n_classes {
+        scratch.totals[class_index] = 0
+    }
+    for index in start..<end {
+        let row: usize = indices[index]
+        let label: usize = usize(labels[row])
+        scratch.totals[label] += 1
+    }
+
+    let min_leaf: usize = config.min_samples_leaf
+    let depth_reached: bool = config.max_depth > 0 && depth >= config.max_depth
+    let too_small: bool = samples < config.min_samples_split || samples < min_leaf * 2
+    let first_label: usize = usize(labels[indices[start]])
+    let pure: bool = scratch.totals[first_label] == u64(samples)
+    if pure || depth_reached || too_small {
+        let offset: usize = tree.values.len()
+        let total_f: f64 = f64(samples)
+        for class_index in 0..<n_classes {
+            tree.values->push(f64(scratch.totals[class_index]) / total_f)
+        }
+        tree.nodes->push(leaf_node(offset))
+        return tree.nodes.len() - 1
+    }
+
+    scratch.feature_order->clear()
+    for feature in 0..<columns {
+        scratch.feature_order->push(feature)
+    }
+    rng->shuffle(mut scratch.feature_order)
+    let candidates: usize
+    if config.max_features != 0 && config.max_features < columns {
+        candidates = config.max_features
+    } else {
+        candidates = columns
+    }
+
+    let samples_f: f64 = f64(samples)
+    var parent_score: f64 = 0.0
+    for class_index in 0..<n_classes {
+        let count_f: f64 = f64(scratch.totals[class_index])
+        parent_score += count_f * count_f / samples_f
+    }
+    var best_score: f64 = parent_score
+    var best_feature: usize = 0
+    var best_threshold: f64 = 0.0
+    var found: bool = false
+    let stop: usize = samples - 1
+
+    for candidate in 0..<candidates {
+        let feature: usize = scratch.feature_order[candidate]
+        scratch->fill_observations(features, feature, columns, indices, start, end)
+        for class_index in 0..<n_classes {
+            scratch.left_counts[class_index] = 0
+        }
+        var left_sq: f64 = 0.0
+        var right_sq: f64 = 0.0
+        for class_index in 0..<n_classes {
+            let total_f: f64 = f64(scratch.totals[class_index])
+            right_sq += total_f * total_f
+        }
+        for position in 0..<stop {
+            let value: f64 = scratch.observations[position].value
+            let row: usize = scratch.observations[position].row
+            let label: usize = usize(labels[row])
+            let before: u64 = scratch.left_counts[label]
+            let after: u64 = before + 1
+            scratch.left_counts[label] = after
+            let before_f: f64 = f64(before)
+            let after_f: f64 = f64(after)
+            left_sq += after_f * after_f - before_f * before_f
+            let right_before: u64 = scratch.totals[label] - before
+            let right_after: u64 = scratch.totals[label] - after
+            let right_before_f: f64 = f64(right_before)
+            let right_after_f: f64 = f64(right_after)
+            right_sq += right_after_f * right_after_f - right_before_f * right_before_f
+            let next_value: f64 = scratch.observations[position + 1].value
+            if value == next_value {
+                continue
+            }
+            let left: usize = position + 1
+            let right: usize = samples - left
+            if left < min_leaf || right < min_leaf {
+                continue
+            }
+            let left_f: f64 = f64(left)
+            let right_f: f64 = f64(right)
+            let score: f64 = left_sq / left_f + right_sq / right_f
+            if score > best_score {
+                best_score = score
+                best_feature = feature
+                best_threshold = threshold_between(value, next_value)
+                found = true
+            }
+        }
+    }
+
+    if !found {
+        let offset: usize = tree.values.len()
+        let total_f: f64 = f64(samples)
+        for class_index in 0..<n_classes {
+            tree.values->push(f64(scratch.totals[class_index]) / total_f)
+        }
+        tree.nodes->push(leaf_node(offset))
+        return tree.nodes.len() - 1
+    }
+
+    var left_pos: usize = start
+    for index in start..<end {
+        let row: usize = indices[index]
+        let value: f64 = features[row * columns + best_feature]
+        if value <= best_threshold {
+            if left_pos != index {
+                indices->swap(left_pos, index)
+            }
+            left_pos += 1
+        }
+    }
+
+    let node_id: usize = tree.nodes.len()
+    tree.nodes->push(leaf_node(0))
+    let left_id: usize = tree->build_classifier_node(
+        features,
+        labels,
+        columns,
+        n_classes,
+        mut indices,
+        start,
+        left_pos,
+        depth + 1,
+        config,
+        mut rng,
+        mut scratch,
+    )
+    let right_id: usize = tree->build_classifier_node(
+        features,
+        labels,
+        columns,
+        n_classes,
+        mut indices,
+        left_pos,
+        end,
+        depth + 1,
+        config,
+        mut rng,
+        mut scratch,
+    )
+    tree.nodes[node_id] = internal_node(best_feature, best_threshold, left_id, right_id)
+    return node_id
+}
+
+fn prepare_regression_node(targets: []f64, indices: []usize) RegressionStats {
+    let samples_f: f64 = f64(indices.len())
+    var sum: f64 = 0.0
+    for row in indices {
+        sum += targets[row]
+    }
+    let mean: f64 = sum / samples_f
+    var centered_sum: f64 = 0.0
+    var centered_sq: f64 = 0.0
+    for row in indices {
+        let delta: f64 = targets[row] - mean
+        centered_sum += delta
+        centered_sq += delta * delta
+    }
+    return RegressionStats{ mean: mean, centered_sum: centered_sum, centered_sq: centered_sq }
+}
+
+fn (tree: mut Tree)->build_regressor_node(
+    features: []f64,
+    targets: []f64,
+    columns: usize,
+    indices: []usize,
+    sorted_indices: []usize,
+    depth: usize,
+    config: Config,
+    rng: mut Rng,
+    scratch: mut Scratch,
+) usize {
+    let samples: usize = indices.len()
+    let stats: RegressionStats = prepare_regression_node(targets, indices)
+    let min_leaf: usize = config.min_samples_leaf
+    let depth_reached: bool = config.max_depth > 0 && depth >= config.max_depth
+    let too_small: bool = samples < config.min_samples_split || samples < min_leaf * 2
+    if stats.centered_sq <= 0.0 || depth_reached || too_small {
+        let offset: usize = tree.values.len()
+        tree.values->push(stats.mean)
+        tree.nodes->push(leaf_node(offset))
+        return tree.nodes.len() - 1
+    }
+
+    scratch.feature_order->clear()
+    for feature in 0..<columns {
+        scratch.feature_order->push(feature)
+    }
+    rng->shuffle(mut scratch.feature_order)
+    let candidates: usize
+    if config.max_features != 0 && config.max_features < columns {
+        candidates = config.max_features
+    } else {
+        candidates = columns
+    }
+
+    var best_error: f64 = stats.centered_sq
+    var best_feature: usize = 0
+    var best_threshold: f64 = 0.0
+    var found: bool = false
+    let stop: usize = samples - 1
+
+    for candidate in 0..<candidates {
+        let feature: usize = scratch.feature_order[candidate]
+        scratch->fill_observations(features, feature, columns, sorted_indices, 0, samples)
+        var left_sum: f64 = 0.0
+        var left_sq: f64 = 0.0
+        for position in 0..<stop {
+            let value: f64 = scratch.observations[position].value
+            let row: usize = scratch.observations[position].row
+            let delta: f64 = targets[row] - stats.mean
+            left_sum += delta
+            left_sq += delta * delta
+            let next_value: f64 = scratch.observations[position + 1].value
+            if value == next_value {
+                continue
+            }
+            let left: usize = position + 1
+            let right: usize = samples - left
+            if left < min_leaf || right < min_leaf {
+                continue
+            }
+            let left_f: f64 = f64(left)
+            let right_f: f64 = f64(right)
+            let right_sum: f64 = stats.centered_sum - left_sum
+            let right_sq: f64 = stats.centered_sq - left_sq
+            let error: f64 = (
+                left_sq - left_sum * left_sum / left_f + right_sq - right_sum * right_sum / right_f
+            )
+            if error < best_error {
+                best_error = error
+                best_feature = feature
+                best_threshold = threshold_between(value, next_value)
+                found = true
+            }
+        }
+    }
+
+    if !found {
+        let offset: usize = tree.values.len()
+        tree.values->push(stats.mean)
+        tree.nodes->push(leaf_node(offset))
+        return tree.nodes.len() - 1
+    }
+
+    var left_indices = List<usize>.new()
+    left_indices->reserve(samples)
+    var right_indices = List<usize>.new()
+    right_indices->reserve(samples)
+    for row in indices {
+        let value: f64 = features[row * columns + best_feature]
+        if value <= best_threshold {
+            left_indices->push(row)
+        } else {
+            right_indices->push(row)
+        }
+    }
+    var left_sorted = List<usize>.new()
+    left_sorted->reserve(samples)
+    var right_sorted = List<usize>.new()
+    right_sorted->reserve(samples)
+    for row in sorted_indices {
+        let value: f64 = features[row * columns + best_feature]
+        if value <= best_threshold {
+            left_sorted->push(row)
+        } else {
+            right_sorted->push(row)
+        }
+    }
+
+    let node_id: usize = tree.nodes.len()
+    tree.nodes->push(leaf_node(0))
+    let left_id: usize = tree->build_regressor_node(
+        features,
+        targets,
+        columns,
+        left_indices,
+        left_sorted,
+        depth + 1,
+        config,
+        mut rng,
+        mut scratch,
+    )
+    let right_id: usize = tree->build_regressor_node(
+        features,
+        targets,
+        columns,
+        right_indices,
+        right_sorted,
+        depth + 1,
+        config,
+        mut rng,
+        mut scratch,
+    )
+    tree.nodes[node_id] = internal_node(best_feature, best_threshold, left_id, right_id)
+    return node_id
+}
+
+fn fit_classifier_tree(
+    features: []f64,
+    labels: []u64,
+    columns: usize,
+    n_classes: usize,
+    rows: usize,
+    config: Config,
+    tree_index: usize,
+    track_oob: bool,
+) FittedTree {
+    var rng = Rng.seeded(config.seed + u64(tree_index))
+    var bag: Bag = draw_bag(rows, config, mut rng, track_oob)
+    var tree = Tree.new()
+    let max_samples: usize = bootstrap_sample_count(rows, config)
+    var scratch = Scratch.new(max_samples, columns, n_classes)
+    let sample_count: usize = bag.indices.len()
+    tree->build_classifier_node(
+        features,
+        labels,
+        columns,
+        n_classes,
+        mut bag.indices,
+        0,
+        sample_count,
+        0,
+        config,
+        mut rng,
+        mut scratch,
+    )
+    return FittedTree{ tree: own tree, bag: own bag.in_bag }
+}
+
+fn fit_classifier(
+    features: []f64,
+    labels: []u64,
+    rows: usize,
+    columns: usize,
+    n_classes: usize,
+    config: Config,
+    track_oob: bool,
+    cpu: std::Cpu,
+) Forest!RunError {
+    try validate_features(features, rows, columns)
+    try validate_labels(labels, rows, n_classes)
+    try config.validate(columns)
+
+    var trees = List<Tree>.new()
+    trees->reserve(config.trees)
+    var bags = List<List<u8>>.new()
+    bags->reserve(config.trees)
+    if config.threads <= 1 {
+        var rng = Rng.seeded(config.seed)
+        let max_samples: usize = bootstrap_sample_count(rows, config)
+        var scratch = Scratch.new(max_samples, columns, n_classes)
+        for _ in 0..<config.trees {
+            var bag: Bag = draw_bag(rows, config, mut rng, track_oob)
+            var tree = Tree.new()
+            let sample_count: usize = bag.indices.len()
+            tree->build_classifier_node(
+                features,
+                labels,
+                columns,
+                n_classes,
+                mut bag.indices,
+                0,
+                sample_count,
+                0,
+                config,
+                mut rng,
+                mut scratch,
+            )
+            trees->push(own tree)
+            bags->push(own bag.in_bag)
+        }
+    } else {
+        let workers: usize = min_usize(config.threads, config.trees)
+        var fitted = List<FittedTree>.new()
+        fitted->reserve(config.trees)
+        for _ in 0..<config.trees {
+            fitted->push(FittedTree{ tree: Tree.new(), bag: List<u8>.new() })
+        }
+        taskgroup (cpu, limit: workers) {
+            for tree_index in 0..<config.trees {
+                fitted[tree_index] = spawn fit_classifier_tree(
+                    features,
+                    labels,
+                    columns,
+                    n_classes,
+                    rows,
+                    config,
+                    tree_index,
+                    track_oob,
+                )
+            }
+        }
+        for let item = fitted->pop_first() {
+            trees->push(own item.tree)
+            bags->push(own item.bag)
+        }
+    }
+    return Forest{ trees: own trees, bags: own bags, columns: columns, n_classes: n_classes }
+}
+
+fn fit_regressor_tree(
+    features: []f64,
+    targets: []f64,
+    columns: usize,
+    rows: usize,
+    config: Config,
+    tree_index: usize,
+    track_oob: bool,
+) FittedTree {
+    var rng = Rng.seeded(config.seed + u64(tree_index))
+    let bag: Bag = draw_bag(rows, config, mut rng, track_oob)
+    var sorted_indices: List<usize> = bag.indices.clone()
+    sorted_indices->sort()
+    var tree = Tree.new()
+    let max_samples: usize = bootstrap_sample_count(rows, config)
+    var scratch = Scratch.new(max_samples, columns, 0)
+    tree->build_regressor_node(
+        features,
+        targets,
+        columns,
+        bag.indices,
+        sorted_indices,
+        0,
+        config,
+        mut rng,
+        mut scratch,
+    )
+    return FittedTree{ tree: own tree, bag: own bag.in_bag }
+}
+
+fn fit_regressor(
+    features: []f64,
+    targets: []f64,
+    rows: usize,
+    columns: usize,
+    config: Config,
+    track_oob: bool,
+    cpu: std::Cpu,
+) Forest!RunError {
+    try validate_features(features, rows, columns)
+    if targets.len() != rows {
+        return RunError.Fit
+    }
+    for target in targets {
+        if !math::is_finite(target) {
+            return RunError.Fit
+        }
+    }
+    try config.validate(columns)
+
+    var trees = List<Tree>.new()
+    trees->reserve(config.trees)
+    var bags = List<List<u8>>.new()
+    bags->reserve(config.trees)
+    if config.threads <= 1 {
+        var rng = Rng.seeded(config.seed)
+        let max_samples: usize = bootstrap_sample_count(rows, config)
+        var scratch = Scratch.new(max_samples, columns, 0)
+        for _ in 0..<config.trees {
+            let bag: Bag = draw_bag(rows, config, mut rng, track_oob)
+            var sorted_indices: List<usize> = bag.indices.clone()
+            sorted_indices->sort()
+            var tree = Tree.new()
+            tree->build_regressor_node(
+                features,
+                targets,
+                columns,
+                bag.indices,
+                sorted_indices,
+                0,
+                config,
+                mut rng,
+                mut scratch,
+            )
+            trees->push(own tree)
+            bags->push(own bag.in_bag)
+        }
+    } else {
+        let workers: usize = min_usize(config.threads, config.trees)
+        var fitted = List<FittedTree>.new()
+        fitted->reserve(config.trees)
+        for _ in 0..<config.trees {
+            fitted->push(FittedTree{ tree: Tree.new(), bag: List<u8>.new() })
+        }
+        taskgroup (cpu, limit: workers) {
+            for tree_index in 0..<config.trees {
+                fitted[tree_index] = spawn fit_regressor_tree(
+                    features,
+                    targets,
+                    columns,
+                    rows,
+                    config,
+                    tree_index,
+                    track_oob,
+                )
+            }
+        }
+        for let item = fitted->pop_first() {
+            trees->push(own item.tree)
+            bags->push(own item.bag)
+        }
+    }
+    return Forest{ trees: own trees, bags: own bags, columns: columns, n_classes: 0 }
+}
+
+fn (tree: Tree).leaf_for(features: []f64, row: usize, columns: usize) usize {
+    let base: usize = row * columns
+    var node_id: usize = 0
+    for {
+        let node: Node = tree.nodes[node_id]
+        if node.feature == LEAF_FEATURE {
+            return usize(node.value_offset)
+        }
+        if features[base + usize(node.feature)] <= node.threshold {
+            node_id = usize(node.left)
+        } else {
+            node_id = usize(node.right)
+        }
+    }
+}
+
+fn predict_proba_chunk(
+    trees: []Tree,
+    features: []f64,
+    columns: usize,
+    n_classes: usize,
+    start: usize,
+    end: usize,
+) List<f64> {
+    let count: usize = end - start
+    var local = List<f64>.filled(count * n_classes, 0.0)
+    let trees_f: f64 = f64(trees.len())
+    for local_row in 0..<count {
+        let row: usize = start + local_row
+        let base: usize = local_row * n_classes
+        for tree in trees {
+            let offset: usize = tree.leaf_for(features, row, columns)
+            for class_index in 0..<n_classes {
+                local[base + class_index] += tree.values[offset + class_index]
+            }
+        }
+        for class_index in 0..<n_classes {
+            local[base + class_index] = local[base + class_index] / trees_f
+        }
+    }
+    return local
+}
+
+fn (forest: Forest).predict_proba(features: []f64, rows: usize) List<f64>!RunError {
+    try validate_features(features, rows, forest.columns)
+    let n_classes: usize = forest.n_classes
+    var output = List<f64>.filled(rows * n_classes, 0.0)
+    let trees_f: f64 = f64(forest.trees.len())
+    for row in 0..<rows {
+        let base: usize = row * n_classes
+        for tree in forest.trees {
+            let offset: usize = tree.leaf_for(features, row, forest.columns)
+            for class_index in 0..<n_classes {
+                output[base + class_index] += tree.values[offset + class_index]
+            }
+        }
+        for class_index in 0..<n_classes {
+            output[base + class_index] = output[base + class_index] / trees_f
+        }
+    }
+    return output
+}
+
+fn (forest: Forest).predict_proba_parallel(
+    features: []f64,
+    rows: usize,
+    threads: usize,
+    cpu: std::Cpu,
+) List<f64>!RunError {
+    if threads <= 1 || rows < 4096 {
+        return try forest.predict_proba(features, rows)
+    }
+    try validate_features(features, rows, forest.columns)
+    let workers: usize = min_usize(threads, rows)
+    let chunk_size: usize = (rows + workers - 1) / workers
+    let chunk_count: usize = (rows + chunk_size - 1) / chunk_size
+    let trees: []Tree = forest.trees
+    let columns: usize = forest.columns
+    let n_classes: usize = forest.n_classes
+    var parts = List<List<f64>>.new()
+    parts->reserve(chunk_count)
+    for _ in 0..<chunk_count {
+        parts->push(List<f64>.new())
+    }
+    taskgroup (cpu, limit: workers) {
+        for chunk in 0..<chunk_count {
+            let start: usize = chunk * chunk_size
+            let end: usize = min_usize(start + chunk_size, rows)
+            parts[chunk] = spawn predict_proba_chunk(
+                trees,
+                features,
+                columns,
+                n_classes,
+                start,
+                end,
+            )
+        }
+    }
+    var output = List<f64>.new()
+    output->reserve(rows * n_classes)
+    for let part = parts->pop_first() {
+        for value in part {
+            output->push(value)
+        }
+    }
+    return output
+}
+
+fn predict_labels(probabilities: []f64, rows: usize, n_classes: usize) List<u64> {
+    var labels = List<u64>.new()
+    labels->reserve(rows)
+    for row in 0..<rows {
+        let base: usize = row * n_classes
+        var winner: usize = 0
+        var best: f64 = probabilities[base]
+        for class_index in 1..<n_classes {
+            let value: f64 = probabilities[base + class_index]
+            if value > best {
+                best = value
+                winner = class_index
+            }
+        }
+        labels->push(u64(winner))
+    }
+    return labels
+}
+
+fn predict_values_chunk(
+    trees: []Tree,
+    features: []f64,
+    columns: usize,
+    start: usize,
+    end: usize,
+) List<f64> {
+    let count: usize = end - start
+    var local = List<f64>.new()
+    local->reserve(count)
+    let trees_f: f64 = f64(trees.len())
+    for local_row in 0..<count {
+        let row: usize = start + local_row
+        var sum: f64 = 0.0
+        for tree in trees {
+            let offset: usize = tree.leaf_for(features, row, columns)
+            sum += tree.values[offset]
+        }
+        local->push(sum / trees_f)
+    }
+    return local
+}
+
+fn (forest: Forest).predict_values(features: []f64, rows: usize) List<f64>!RunError {
+    try validate_features(features, rows, forest.columns)
+    var output = List<f64>.new()
+    output->reserve(rows)
+    let trees_f: f64 = f64(forest.trees.len())
+    for row in 0..<rows {
+        var sum: f64 = 0.0
+        for tree in forest.trees {
+            let offset: usize = tree.leaf_for(features, row, forest.columns)
+            sum += tree.values[offset]
+        }
+        output->push(sum / trees_f)
+    }
+    return output
+}
+
+fn (forest: Forest).predict_values_parallel(
+    features: []f64,
+    rows: usize,
+    threads: usize,
+    cpu: std::Cpu,
+) List<f64>!RunError {
+    if threads <= 1 || rows < 4096 {
+        return try forest.predict_values(features, rows)
+    }
+    try validate_features(features, rows, forest.columns)
+    let workers: usize = min_usize(threads, rows)
+    let chunk_size: usize = (rows + workers - 1) / workers
+    let chunk_count: usize = (rows + chunk_size - 1) / chunk_size
+    let trees: []Tree = forest.trees
+    let columns: usize = forest.columns
+    var parts = List<List<f64>>.new()
+    parts->reserve(chunk_count)
+    for _ in 0..<chunk_count {
+        parts->push(List<f64>.new())
+    }
+    taskgroup (cpu, limit: workers) {
+        for chunk in 0..<chunk_count {
+            let start: usize = chunk * chunk_size
+            let end: usize = min_usize(start + chunk_size, rows)
+            parts[chunk] = spawn predict_values_chunk(trees, features, columns, start, end)
+        }
+    }
+    var output = List<f64>.new()
+    output->reserve(rows)
+    for let part = parts->pop_first() {
+        for value in part {
+            output->push(value)
+        }
+    }
+    return output
+}
+
+fn (forest: Forest).oob_proba(features: []f64, rows: usize) OobPredictions!RunError {
+    try validate_features(features, rows, forest.columns)
+    let n_classes: usize = forest.n_classes
+    var sums = List<f64>.filled(rows * n_classes, 0.0)
+    var counts = List<u64>.filled(rows, 0)
+    for tree_index in 0..<forest.trees.len() {
+        let tree: Tree = forest.trees[tree_index]
+        let bag: List<u8> = forest.bags[tree_index]
+        for row in 0..<rows {
+            if bag[row] != 0 {
+                continue
+            }
+            let offset: usize = tree.leaf_for(features, row, forest.columns)
+            let base: usize = row * n_classes
+            for class_index in 0..<n_classes {
+                sums[base + class_index] += tree.values[offset + class_index]
+            }
+            counts[row] += 1
+        }
+    }
+    for row in 0..<rows {
+        if counts[row] == 0 {
+            continue
+        }
+        let base: usize = row * n_classes
+        let count_f: f64 = f64(counts[row])
+        for class_index in 0..<n_classes {
+            sums[base + class_index] = sums[base + class_index] / count_f
+        }
+    }
+    return OobPredictions{ values: own sums, counts: own counts }
+}
+
+fn (forest: Forest).oob_predictions(features: []f64, rows: usize) OobPredictions!RunError {
+    try validate_features(features, rows, forest.columns)
+    var sums = List<f64>.filled(rows, 0.0)
+    var counts = List<u64>.filled(rows, 0)
+    for tree_index in 0..<forest.trees.len() {
+        let tree: Tree = forest.trees[tree_index]
+        let bag: List<u8> = forest.bags[tree_index]
+        for row in 0..<rows {
+            if bag[row] != 0 {
+                continue
+            }
+            let offset: usize = tree.leaf_for(features, row, forest.columns)
+            sums[row] += tree.values[offset]
+            counts[row] += 1
+        }
+    }
+    for row in 0..<rows {
+        if counts[row] == 0 {
+            continue
+        }
+        let count_f: f64 = f64(counts[row])
+        sums[row] = sums[row] / count_f
+    }
+    return OobPredictions{ values: own sums, counts: own counts }
+}
+
+fn parse_binary_config(cli: []String, columns: usize) Config!RunError {
+    let bootstrap_value: usize = try parse_usize(cli[10])
+    if bootstrap_value > 1 {
+        return RunError.Usage
+    }
+    return Config{
+        trees: try parse_usize(cli[5]),
+        max_features: try parse_max_features(cli[6], columns),
+        max_depth: try parse_usize(cli[7]),
+        min_samples_split: try parse_usize(cli[9]),
+        min_samples_leaf: try parse_usize(cli[8]),
+        bootstrap: bootstrap_value == 1,
+        sample_fraction: try parse_f64_text(cli[11]),
+        seed: try parse_u64_text(cli[12]),
+        threads: 1,
+    }
+}
+
+fn run_binary(cli: []String, io: std::Io) !RunError {
+    if cli.len() != 15 && cli.len() != 16 {
+        return RunError.Usage
+    }
+    let classification: bool = cli[0] == "classification-bin"
+    let regression: bool = cli[0] == "regression-bin"
+    if !classification && !regression {
+        return RunError.Usage
+    }
+    let columns: usize = try parse_usize(cli[14])
+    if columns == 0 {
+        return RunError.Data
+    }
+    let threads: usize
+    if cli.len() == 16 {
+        threads = try parse_usize(cli[15])
+    } else {
+        threads = 1
+    }
+    if threads == 0 {
+        return RunError.Usage
+    }
+    var config: Config = try parse_binary_config(cli, columns)
+    config.threads = threads
+    let n_classes: usize = try parse_usize(cli[13])
+    let prefix: String = cli[4]
+
+    let train_x: List<f64> = try read_f64s(cli[1], io)
+    if train_x.len() % columns != 0 {
+        return RunError.Data
+    }
+    let train_rows: usize = train_x.len() / columns
+    let train_y_raw: List<f64> = try read_f64s(cli[2], io)
+    if train_y_raw.len() != train_rows {
+        return RunError.Data
+    }
+    let test_x: List<f64> = try read_f64s(cli[3], io)
+    if test_x.len() % columns != 0 {
+        return RunError.Data
+    }
+    let test_rows: usize = test_x.len() / columns
+    let cpu: std::Cpu = io.cpu()
+
+    if classification {
+        var labels = List<u64>.new()
+        labels->reserve(train_rows)
+        for value in train_y_raw {
+            if !math::is_finite(value) || value < 0.0 || value != math::floor(value) {
+                return RunError.Data
+            }
+            labels->push(u64(value))
+        }
+        let fit_start: std::Instant = time::monotonic(io)
+        let forest: Forest = try fit_classifier(
+            train_x,
+            labels,
+            train_rows,
+            columns,
+            n_classes,
+            config,
+            false,
+            cpu,
+        )
+        let train_ns: u64 = elapsed_ns(fit_start, io)
+        let predict_start: std::Instant = time::monotonic(io)
+        let probabilities: List<f64> = try forest.predict_proba_parallel(
+            test_x,
+            test_rows,
+            threads,
+            cpu,
+        )
+        let predict_ns: u64 = elapsed_ns(predict_start, io)
+        let predicted_labels: List<u64> = predict_labels(probabilities, test_rows, n_classes)
+        try write_f64_array("${prefix}.probabilities.json", probabilities, io)
+        try write_u64_array("${prefix}.labels.json", predicted_labels, io)
+        try write_timing(
+            prefix,
+            train_ns,
+            predict_ns,
+            0,
+            train_rows,
+            test_rows,
+            columns,
+            config.trees,
+            io,
+        )
+    } else {
+        let fit_start: std::Instant = time::monotonic(io)
+        let forest: Forest = try fit_regressor(
+            train_x,
+            train_y_raw,
+            train_rows,
+            columns,
+            config,
+            false,
+            cpu,
+        )
+        let train_ns: u64 = elapsed_ns(fit_start, io)
+        let predict_start: std::Instant = time::monotonic(io)
+        let predictions: List<f64> = try forest.predict_values_parallel(
+            test_x,
+            test_rows,
+            threads,
+            cpu,
+        )
+        let predict_ns: u64 = elapsed_ns(predict_start, io)
+        try write_f64_array("${prefix}.predictions.json", predictions, io)
+        try write_timing(
+            prefix,
+            train_ns,
+            predict_ns,
+            0,
+            train_rows,
+            test_rows,
+            columns,
+            config.trees,
+            io,
+        )
+    }
+    return
+}
+
+fn run_tsv(cli: []String, io: std::Io) !RunError {
+    if cli.len() != 13 && cli.len() != 14 {
+        return RunError.Usage
+    }
+    let classification: bool = cli[0] == "classification"
+    let regression: bool = cli[0] == "regression"
+    if !classification && !regression {
+        return RunError.Usage
+    }
+    let threads: usize
+    if cli.len() == 14 {
+        threads = try parse_usize(cli[13])
+    } else {
+        threads = 1
+    }
+    if threads == 0 {
+        return RunError.Usage
+    }
+    let bootstrap_value: usize = try parse_usize(cli[9])
+    if bootstrap_value > 1 {
+        return RunError.Usage
+    }
+    let n_classes: usize = try parse_usize(cli[12])
+    let prefix: String = cli[3]
+
+    let train_table: Table = try parse_tsv(cli[1], io)
+    let test_table: Table = try parse_tsv(cli[2], io)
+    if train_table.columns < 2 {
+        return RunError.Data
+    }
+    let columns: usize = train_table.columns - 1
+    if test_table.columns != columns {
+        return RunError.Data
+    }
+    let train_rows: usize = train_table.rows
+    let test_rows: usize = test_table.rows
+    var train_features = List<f64>.new()
+    train_features->reserve(train_rows * columns)
+    var target_values = List<f64>.new()
+    target_values->reserve(train_rows)
+    for row in 0..<train_rows {
+        let base: usize = row * train_table.columns
+        for column in 0..<columns {
+            train_features->push(train_table.values[base + column])
+        }
+        target_values->push(train_table.values[base + columns])
+    }
+    let max_features: usize = try parse_max_features(cli[5], columns)
+    let config: Config = Config{
+        trees: try parse_usize(cli[4]),
+        max_features: max_features,
+        max_depth: try parse_usize(cli[6]),
+        min_samples_split: try parse_usize(cli[8]),
+        min_samples_leaf: try parse_usize(cli[7]),
+        bootstrap: bootstrap_value == 1,
+        sample_fraction: try parse_f64_text(cli[10]),
+        seed: try parse_u64_text(cli[11]),
+        threads: threads,
+    }
+    let cpu: std::Cpu = io.cpu()
+
+    if classification {
+        var labels = List<u64>.new()
+        labels->reserve(train_rows)
+        for value in target_values {
+            if !math::is_finite(value) || value < 0.0 || value != math::floor(value) {
+                return RunError.Data
+            }
+            labels->push(u64(value))
+        }
+        let fit_start: std::Instant = time::monotonic(io)
+        let forest: Forest = try fit_classifier(
+            train_features,
+            labels,
+            train_rows,
+            columns,
+            n_classes,
+            config,
+            true,
+            cpu,
+        )
+        let train_ns: u64 = elapsed_ns(fit_start, io)
+        let predict_start: std::Instant = time::monotonic(io)
+        let probabilities: List<f64> = try forest.predict_proba_parallel(
+            test_table.values,
+            test_rows,
+            threads,
+            cpu,
+        )
+        let predict_ns: u64 = elapsed_ns(predict_start, io)
+        let predicted_labels: List<u64> = predict_labels(probabilities, test_rows, n_classes)
+        try write_f64_array("${prefix}.probabilities.json", probabilities, io)
+        try write_u64_array("${prefix}.labels.json", predicted_labels, io)
+        let oob_start: std::Instant = time::monotonic(io)
+        let oob: OobPredictions = try forest.oob_proba(train_features, train_rows)
+        let oob_ns: u64 = elapsed_ns(oob_start, io)
+        try write_f64_array("${prefix}.oob_values.json", oob.values, io)
+        try write_u64_array("${prefix}.oob_counts.json", oob.counts, io)
+        try write_timing(
+            prefix,
+            train_ns,
+            predict_ns,
+            oob_ns,
+            train_rows,
+            test_rows,
+            columns,
+            config.trees,
+            io,
+        )
+    } else {
+        let fit_start: std::Instant = time::monotonic(io)
+        let forest: Forest = try fit_regressor(
+            train_features,
+            target_values,
+            train_rows,
+            columns,
+            config,
+            true,
+            cpu,
+        )
+        let train_ns: u64 = elapsed_ns(fit_start, io)
+        let predict_start: std::Instant = time::monotonic(io)
+        let predictions: List<f64> = try forest.predict_values_parallel(
+            test_table.values,
+            test_rows,
+            threads,
+            cpu,
+        )
+        let predict_ns: u64 = elapsed_ns(predict_start, io)
+        try write_f64_array("${prefix}.predictions.json", predictions, io)
+        let oob_start: std::Instant = time::monotonic(io)
+        let oob: OobPredictions = try forest.oob_predictions(train_features, train_rows)
+        let oob_ns: u64 = elapsed_ns(oob_start, io)
+        try write_f64_array("${prefix}.oob_values.json", oob.values, io)
+        try write_u64_array("${prefix}.oob_counts.json", oob.counts, io)
+        try write_timing(
+            prefix,
+            train_ns,
+            predict_ns,
+            oob_ns,
+            train_rows,
+            test_rows,
+            columns,
+            config.trees,
+            io,
+        )
+    }
+    return
+}
+
+fn dispatch(cli: []String, io: std::Io) !RunError {
+    if cli.len() == 0 {
+        return RunError.Usage
+    }
+    if cli[0] == "classification-bin" || cli[0] == "regression-bin" {
+        try run_binary(cli, io)
+    } else {
+        try run_tsv(cli, io)
+    }
+    return
+}
+
+fn main(args: []String, io: std::Io) u8 {
+    if args.len() < 2 {
+        stderr::print("rf_runner_kova: usage\n", io)
+        return 1
+    }
+    let result: !RunError = dispatch(args[1..], io)
+    if result.error != null {
+        stderr::print("rf_runner_kova: ${result.error}\n", io)
+        return 1
+    }
+    return 0
+}

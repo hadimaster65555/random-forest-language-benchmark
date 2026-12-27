@@ -30,6 +30,7 @@ from benchmarks.native_runners import (
     build_native,
     native_version,
     parse_engines,
+    report_variant,
     runner_path,
 )
 from benchmarks.run_benchmarks import (
@@ -215,6 +216,7 @@ def run_dataset(
             "peak_rss_mib_min": None if not rss_values else min(rss_values) / (1024 * 1024),
             "peak_rss_mib_max": None if not rss_values else max(rss_values) / (1024 * 1024),
             "wall_s": wall_s,
+            "trial_records": [dict(run) for run in runs],
         })
 
     comparisons: dict[str, dict[str, Any]] = {}
@@ -260,11 +262,11 @@ def build_scaling_report(
     add("## Setup")
     add("")
     add(
-        "This suite measures how Blood, scikit-learn and ranger scale when only the "
+        "This suite measures how the selected engines scale when only the "
         "training row count changes. All rows have **100 numeric columns**. Every engine "
         "receives the same little-endian float64 matrix files, shares the same **100,000-row "
         f"held-out test set**, and uses identical forest settings on {thread_phrase}. "
-        "The V, Rust, and Odin runners are native ports of the same exact forest algorithm; "
+        "The native Rust, V, Odin, and Kova runners port the same exact forest algorithm; "
         "they accept the same binary inputs, include the same feature validation in their "
         "timed fit/predict calls, and write the same timing and prediction files."
     )
@@ -277,6 +279,7 @@ def build_scaling_report(
         ("rust", "rust"),
         ("v", "v"),
         ("odin", "odin"),
+        ("kova", "kova"),
     ):
         if key in environment and environment[key] not in ("not used", None, "unknown"):
             engine_rows.append([name, str(environment[key])])
@@ -287,7 +290,8 @@ def build_scaling_report(
         add("")
         add(
             "Native build flags: Rust `cargo build --release`; V `-prod -cflags "
-            "'-ffp-contract=off'`; Odin `-o:speed`."
+            "'-ffp-contract=off'`; Odin `-o:speed`; Kova `kova build --release` with "
+            "runtime checks enabled."
         )
         add("")
     add("### Synthetic data")
@@ -325,14 +329,14 @@ def build_scaling_report(
         ["Setting", "Value", "Notes"],
         [
             ["Trees", str(params["trees"]), "first-party, built by each engine"],
-            ["Features tried per split", str(params["max_features"]), "Blood/V/Rust/Odin max_features = sklearn max_features = ranger mtry"],
+            ["Features tried per split", str(params["max_features"]), "Blood/Rust/V/Odin/Kova max_features = sklearn max_features = ranger mtry"],
             ["Max depth", str(params["max_depth"]), "8 splits from root to leaf at most"],
-            ["Min samples per leaf", str(params["min_samples_leaf"]), "Blood/V/Rust/Odin/sklearn min_samples_leaf; ranger min.bucket"],
+            ["Min samples per leaf", str(params["min_samples_leaf"]), "Blood/Rust/V/Odin/Kova/sklearn min_samples_leaf; ranger min.bucket"],
             ["Min samples to split", str(params["min_samples_split"]), "mapped to ranger min.node.size = 99"],
             ["Bootstrap", "yes", "sample with replacement per tree"],
             ["Sample fraction", f"{params['sample_fraction']:.2f}", "per-tree bootstrap draw: 1K, 10K, 50K, 100K rows"],
             ["Seed", str(params["seed"]), "same seed supplied to each engine; RNG streams differ"],
-            ["Threads", str(threads), f"Blood, sklearn n_jobs and ranger num.threads = {threads}"],
+            ["Threads", str(threads), f"Blood, native runners, sklearn n_jobs and ranger num.threads = {threads}"],
             ["Test rows", f"{manifest['test_rows']:,}", "identical shared test set for every training size"],
         ],
     ))
@@ -343,8 +347,8 @@ def build_scaling_report(
         "They are deliberate scaling settings, not a tuning exercise; absolute quality is "
         "not expected to match the higher-accuracy defaults in the main comparison. "
         "ranger uses `probability = TRUE`, Gini splits and `oob.error = FALSE`; scikit-learn "
-        "uses `oob_score = False`; Blood's binary runner skips OOB computation so all timed "
-        "fits exclude it."
+        "uses `oob_score = False`; Blood and the native binary runners skip OOB computation "
+        "so all timed fits exclude it."
     )
     add("")
     blood_fit = "fit_classifier" if threads == 1 else "fit_classifier_parallel"
@@ -354,16 +358,16 @@ def build_scaling_report(
     add(
         "- **Fit (s)** is only the library `fit` call after the whole training matrix is "
         f"loaded: Blood `{blood_fit}`; scikit-learn `RandomForestClassifier.fit`; "
-        "ranger `ranger(...)`; V/Rust/Odin native forest fit functions.\n"
+        "ranger `ranger(...)`; Rust/V/Odin/Kova native forest fit functions.\n"
         "- **Inference (ms)** is only the prediction call on the shared 100K-row test "
         f"matrix: Blood `{blood_predict}`; scikit-learn `predict_proba`; ranger `predict`; "
-        "V/Rust/Odin native forest prediction functions. "
+        "Rust/V/Odin/Kova native forest prediction functions. "
         "Both probability and class-label argmax are computed in Python/R/Blood outside "
         "the prediction timer after probabilities are returned.\n"
         "- **Peak RSS (MiB)** is each engine process's maximum resident set measured by "
         "`/usr/bin/time`. It includes the runtime and loaded data, so it is whole-process "
-        "memory, not model-only memory. Blood streams the binary matrix in bounded chunks; "
-        "scikit-learn uses NumPy `fromfile`; ranger uses `readBin` and a transpose. "
+        "memory, not model-only memory. Blood and Kova stream the binary matrix in bounded "
+        "chunks; scikit-learn uses NumPy `fromfile`; ranger uses `readBin` and a transpose. "
         "Loading time is excluded from fit timings but included in peak RSS.\n"
         f"- **{trial_phrase}**; no confidence intervals. Timings use {thread_phrase}."
     )
@@ -494,7 +498,8 @@ def build_scaling_report(
         add("")
         add(
             "Each cell is the median of the repeated trials; brackets show the minimum and "
-            "maximum observed values. All per-trial records are kept in the results JSON."
+            "maximum observed values. All per-trial scalar records are kept in each "
+            "engine's `trial_records` list in the results JSON."
         )
         add("")
     add("## Caveats")
@@ -509,12 +514,18 @@ def build_scaling_report(
         "alone is 762.9 MiB; process runtimes, copies and engine loaders add overhead. "
         "This is not an isolated model-object memory measurement.\n"
         "- scikit-learn uses float32 copies for tree building internally; Blood, ranger, V, "
-        "Rust, and Odin use float64. Separate RNG streams mean bootstrap samples and feature "
-        "draws differ between library engines even with the same seed. Blood/V/Rust/Odin "
-        "port the same RNG and tree logic, so their predictions can match exactly.\n"
-        "- These numbers come from a single run on an 8 GiB Apple M1. R's elapsed timer is "
-        "millisecond-resolution, and asynchronous page-cache state can affect wall-clock "
-        "values. Rerun on the target hardware before drawing deployment conclusions.\n"
+        "Rust, Odin, and Kova use float64. Separate RNG streams mean bootstrap samples and "
+        "feature draws differ between library engines even with the same seed. "
+        "Blood/Rust/V/Odin/Kova port the same RNG and tree logic, so their predictions can "
+        "match exactly.\n"
+        "- " + (
+            "These numbers come from a single run on an 8 GiB Apple M1."
+            if trials == 1 else
+            f"These numbers are medians of {trials} trials on an 8 GiB Apple M1; each "
+            "engine ran in each position once."
+        ) + " R's elapsed timer is millisecond-resolution, and asynchronous page-cache "
+        "state can affect wall-clock values. Rerun on the target hardware before drawing "
+        "deployment conclusions.\n"
         "- The DGP is synthetic classification only; these numbers do not cover regression, "
         "categorical features, missing values or execution with other thread counts."
     )
@@ -530,7 +541,7 @@ def build_scaling_report(
     add("")
     add(
         "This regenerates the ~1.4 GB binary inputs under `benchmarks/work/scaling/data/`, "
-        "builds the Blood release runner, runs every engine on every size, and rewrites "
+        "builds the selected runners, runs every engine on every size, and rewrites "
         f"`{SCALE_RESULTS_DIR.relative_to(ROOT)}/report.md`, `summary.csv` and `results.json`."
     )
     add("")
@@ -575,7 +586,7 @@ def main() -> int:
     parser.add_argument(
         "--engines",
         default="blood,scikit-learn,ranger",
-        help="comma-separated engines (blood,scikit-learn,ranger,rust,v,odin)",
+        help="comma-separated engines (blood,scikit-learn,ranger,rust,v,odin,kova)",
     )
     args = parser.parse_args()
     if args.threads < 1:
@@ -586,12 +597,7 @@ def main() -> int:
         ENGINES = parse_engines(args.engines)
     except ValueError as error:
         parser.error(str(error))
-    has_native = any(engine in NATIVE_ENGINES for engine in ENGINES)
-    suffix = ""
-    if has_native:
-        suffix += "_lang"
-    if args.threads > 1:
-        suffix += "_mt"
+    suffix = report_variant(ENGINES, args.threads, DEFAULT_SPEC_ENGINES)
     if suffix:
         SCALE_RUNS_DIR = ROOT / "benchmarks" / "work" / "scaling" / f"runs{suffix}"
         SCALE_RESULTS_DIR = ROOT / "results" / f"scaling{suffix}"

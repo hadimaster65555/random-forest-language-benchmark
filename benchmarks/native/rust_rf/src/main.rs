@@ -81,18 +81,20 @@ fn f64_sort_key(value: f64) -> u64 {
 
 #[derive(Clone, Copy)]
 struct Observation {
+    key: u64,
     value: f64,
     row: u64,
 }
 
+const LEAF_FEATURE: u32 = u32::MAX;
+
 #[derive(Clone, Copy)]
 struct Node {
-    leaf: bool,
-    feature: usize,
     threshold: f64,
-    left: usize,
-    right: usize,
-    value_offset: usize,
+    feature: u32,
+    left: u32,
+    right: u32,
+    value_offset: u32,
 }
 
 struct Tree {
@@ -102,6 +104,8 @@ struct Tree {
 
 struct Scratch {
     observations: Vec<Observation>,
+    observations_tmp: Vec<Observation>,
+    radix_counts: Vec<usize>,
     feature_order: Vec<usize>,
     left_counts: Vec<u64>,
     totals: Vec<u64>,
@@ -111,6 +115,8 @@ impl Scratch {
     fn new(max_samples: usize, columns: usize, n_classes: usize) -> Self {
         Scratch {
             observations: Vec::with_capacity(max_samples),
+            observations_tmp: Vec::with_capacity(max_samples),
+            radix_counts: Vec::with_capacity(1 << 11),
             feature_order: Vec::with_capacity(columns),
             left_counts: vec![0; n_classes],
             totals: vec![0; n_classes],
@@ -149,24 +155,86 @@ fn threshold_between(low: f64, high: f64) -> f64 {
 #[inline]
 fn leaf_node(value_offset: usize) -> Node {
     Node {
-        leaf: true,
-        feature: 0,
         threshold: 0.0,
+        feature: LEAF_FEATURE,
         left: 0,
         right: 0,
-        value_offset,
+        value_offset: value_offset as u32,
     }
 }
 
 #[inline]
 fn internal_node(feature: usize, threshold: f64, left: usize, right: usize) -> Node {
     Node {
-        leaf: false,
-        feature,
         threshold,
-        left,
-        right,
+        feature: feature as u32,
+        left: left as u32,
+        right: right as u32,
         value_offset: 0,
+    }
+}
+
+const RADIX_BITS: u64 = 11;
+const RADIX_SIZE: usize = 1 << RADIX_BITS as usize;
+const RADIX_MASK: u64 = RADIX_SIZE as u64 - 1;
+const RADIX_THRESHOLD: usize = 2048;
+
+fn radix_sort_observations(
+    observations: &mut Vec<Observation>,
+    tmp: &mut Vec<Observation>,
+    counts: &mut Vec<usize>,
+) {
+    let n = observations.len();
+    if n < RADIX_THRESHOLD {
+        observations.sort_unstable_by(|a, b| {
+            a.key.cmp(&b.key).then_with(|| a.row.cmp(&b.row))
+        });
+        return;
+    }
+    tmp.resize(
+        n,
+        Observation {
+            key: 0,
+            value: 0.0,
+            row: 0,
+        },
+    );
+    if counts.len() < RADIX_SIZE {
+        counts.resize(RADIX_SIZE, 0);
+    }
+    let mut src: &mut [Observation] = observations.as_mut_slice();
+    let mut dst: &mut [Observation] = tmp.as_mut_slice();
+    for pass in 0..6u64 {
+        let shift = pass * RADIX_BITS;
+        counts.fill(0);
+        for item in src.iter() {
+            counts[((item.key >> shift) & RADIX_MASK) as usize] += 1;
+        }
+        let mut total = 0usize;
+        for count in counts.iter_mut().take(RADIX_SIZE) {
+            let value = *count;
+            *count = total;
+            total += value;
+        }
+        for item in src.iter() {
+            let bucket = ((item.key >> shift) & RADIX_MASK) as usize;
+            let position = counts[bucket];
+            dst[position] = *item;
+            counts[bucket] = position + 1;
+        }
+        std::mem::swap(&mut src, &mut dst);
+    }
+    let mut start = 0usize;
+    while start < n {
+        let key = observations[start].key;
+        let mut end = start + 1;
+        while end < n && observations[end].key == key {
+            end += 1;
+        }
+        if end - start > 1 && !(start == 0 && end == n) {
+            observations[start..end].sort_unstable_by_key(|item| item.row);
+        }
+        start = end;
     }
 }
 
@@ -180,16 +248,18 @@ fn fill_observations(
     scratch.observations.clear();
     for &row in indices {
         let index = row as usize;
+        let value = features[index * columns + feature];
         scratch.observations.push(Observation {
-            value: features[index * columns + feature],
+            key: f64_sort_key(value),
+            value,
             row,
         });
     }
-    scratch.observations.sort_unstable_by(|a, b| {
-        let ka = f64_sort_key(a.value);
-        let kb = f64_sort_key(b.value);
-        ka.cmp(&kb).then_with(|| a.row.cmp(&b.row))
-    });
+    radix_sort_observations(
+        &mut scratch.observations,
+        &mut scratch.observations_tmp,
+        &mut scratch.radix_counts,
+    );
 }
 
 fn build_classifier_node(
@@ -263,8 +333,9 @@ fn build_classifier_node(
             right_sq += total * total;
         }
         for position in 0..(samples - 1) {
-            let observation = scratch.observations[position];
-            let label = labels[observation.row as usize] as usize;
+            let value = scratch.observations[position].value;
+            let row = scratch.observations[position].row;
+            let label = labels[row as usize] as usize;
             let before = scratch.left_counts[label];
             let after = before + 1;
             scratch.left_counts[label] = after;
@@ -274,8 +345,8 @@ fn build_classifier_node(
             let right_before = (scratch.totals[label] - before) as f64;
             let right_after = (scratch.totals[label] - after) as f64;
             right_sq += right_after * right_after - right_before * right_before;
-            let next = scratch.observations[position + 1];
-            if observation.value == next.value {
+            let next_value = scratch.observations[position + 1].value;
+            if value == next_value {
                 continue;
             }
             let left = position + 1;
@@ -289,7 +360,7 @@ fn build_classifier_node(
             if score > best_score {
                 best_score = score;
                 best_feature = feature;
-                best_threshold = threshold_between(observation.value, next.value);
+                best_threshold = threshold_between(value, next_value);
                 found = true;
             }
         }
@@ -520,12 +591,13 @@ fn build_regressor_node(
         let mut left_sum = 0.0;
         let mut left_sq = 0.0;
         for position in 0..(samples - 1) {
-            let observation = scratch.observations[position];
-            let delta = targets[observation.row as usize] - mean;
+            let value = scratch.observations[position].value;
+            let row = scratch.observations[position].row;
+            let delta = targets[row as usize] - mean;
             left_sum += delta;
             left_sq += delta * delta;
-            let next = scratch.observations[position + 1];
-            if observation.value == next.value {
+            let next_value = scratch.observations[position + 1].value;
+            if value == next_value {
                 continue;
             }
             let left = position + 1;
@@ -542,7 +614,7 @@ fn build_regressor_node(
             if error < best_error {
                 best_error = error;
                 best_feature = feature;
-                best_threshold = threshold_between(observation.value, next.value);
+                best_threshold = threshold_between(value, next_value);
                 found = true;
             }
         }
@@ -565,7 +637,6 @@ fn build_regressor_node(
             right_indices.push(row);
         }
     }
-
     let node_id = tree.nodes.len();
     tree.nodes.push(leaf_node(0));
     let left_id = build_regressor_node(
@@ -703,13 +774,13 @@ fn leaf_for(tree: &Tree, features: &[f64], row: usize, columns: usize) -> usize 
     let mut node_id = 0usize;
     loop {
         let node = &tree.nodes[node_id];
-        if node.leaf {
-            return node.value_offset;
+        if node.feature == LEAF_FEATURE {
+            return node.value_offset as usize;
         }
-        if features[base + node.feature] <= node.threshold {
-            node_id = node.left;
+        if features[base + node.feature as usize] <= node.threshold {
+            node_id = node.left as usize;
         } else {
-            node_id = node.right;
+            node_id = node.right as usize;
         }
     }
 }
