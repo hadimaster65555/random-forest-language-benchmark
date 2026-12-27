@@ -84,6 +84,7 @@ Read `references/ownership-and-traps.md` before changing tree builders or data s
 - The project runner uses `std.time.Timer.start()` / `.elapsed_ns()`, `std.json.encode` for shortest round-trip float JSON, headerless TSV for small comparisons, and chunked little-endian float64 binary files (`classification-bin` / `regression-bin`) for the 100-column, up-to-1M-row scaling suite. See `references/benchmark-recipe.md`.
 - Scaling results live in `results/scaling/report.md`; reproduce with `uv run python -m benchmarks.run_scaling --force-data`. All-core results live in `results/scaling_mt/report.md` and `results/latest_mt/report.md`; reproduce with `--threads 8`.
 - Parallel forest APIs (`fit_classifier_parallel`, `fit_regressor_parallel`, `predict_proba_parallel`, `predict_parallel`, `predict_values_parallel`) declare `needs { std.tasks.Tasks }`; `main.blood` provides `std.tasks.PoolTasks`, and `BLOOD_THREADS` controls worker width. Parallel fitting derives a deterministic seed from `config.seed + tree_index` so results do not depend on scheduling.
+- Native V, Rust, and Odin runners live under `benchmarks/native/` and are selected with `--engines`. Multi-language reports are under `results/*_lang/` and `results/*_lang_mt/`; scaling supports `--trials N` median/min/max aggregation and rotated engine order.
 
 ## Read next
 

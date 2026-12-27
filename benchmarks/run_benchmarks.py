@@ -29,12 +29,20 @@ from sklearn.metrics import accuracy_score, f1_score, log_loss, mean_absolute_er
 from benchmarks.prepare_data import ROOT, WORK_DIR, prepare_all
 from benchmarks.specs import (
     CORE_EXPERIMENTS,
-    ENGINES,
+    ENGINES as DEFAULT_ENGINES,
     Experiment,
     ranger_min_node_size,
     resolve_max_features,
 )
+from benchmarks.native_runners import (
+    NATIVE_ENGINES,
+    build_native,
+    native_version,
+    parse_engines,
+    runner_path,
+)
 
+ENGINES = DEFAULT_ENGINES
 RUNS_DIR = ROOT / "benchmarks" / "work" / "runs"
 RESULTS_DIR = ROOT / "results" / "latest"
 BLOOD_RUNNER = ROOT / "bin" / "blood_forest_runner"
@@ -222,6 +230,76 @@ def load_blood_result(
     return result
 
 
+def load_native_result(
+    engine: str,
+    engine_dir: Path,
+    spec: Experiment,
+    task: str,
+    k: int | None,
+    version: str,
+    threads: int = 1,
+) -> dict[str, Any]:
+    timing = json.loads((engine_dir / "result.timing.json").read_text())
+    result: dict[str, Any] = {
+        "engine": engine,
+        "version": version,
+        "task": task,
+        "train_ns": int(timing["train_ns"]),
+        "predict_ns": int(timing["predict_ns"]),
+        "oob_ns": 0,
+        "train_rows": int(timing["train_rows"]),
+        "test_rows": int(timing["test_rows"]),
+        "features": int(timing["features"]),
+        "model_config": {
+            "n_estimators": spec.trees,
+            "max_features": spec.max_features,
+            "max_features_resolved": resolve_max_features(spec, int(timing["features"])),
+            "max_depth": None if spec.max_depth == 0 else spec.max_depth,
+            "min_samples_leaf": spec.min_samples_leaf,
+            "min_samples_split": spec.min_samples_split,
+            "bootstrap": spec.bootstrap,
+            "sample_fraction": spec.sample_fraction,
+            "seed": spec.seed,
+            "threads": threads,
+        },
+        "oob": None,
+    }
+    if task == "classification":
+        result["probabilities"] = json.loads(
+            (engine_dir / "result.probabilities.json").read_text()
+        )
+        result["labels"] = json.loads((engine_dir / "result.labels.json").read_text())
+    else:
+        result["predictions"] = json.loads(
+            (engine_dir / "result.predictions.json").read_text()
+        )
+    return result
+
+
+def native_command(
+    engine: str,
+    spec: Experiment,
+    columns: int,
+    train: Path,
+    test: Path,
+    engine_dir: Path,
+    k: int | None,
+    threads: int = 1,
+) -> tuple[list[str], Path]:
+    runner = runner_path(engine)
+    if not runner.exists():
+        raise RuntimeError(f"missing native runner {runner}")
+    prefix = engine_dir / "result"
+    command = [
+        str(runner), spec.task, str(train), str(test), str(prefix),
+        str(spec.trees), str(resolve_max_features(spec, columns)), str(spec.max_depth),
+        str(spec.min_samples_leaf), str(spec.min_samples_split),
+        "1" if spec.bootstrap else "0", format(spec.sample_fraction, ".17g"),
+        str(spec.seed), str(k or 0), str(threads),
+    ]
+    return command, prefix
+
+
 def blood_command(
     spec: Experiment, columns: int, train: Path, test: Path, engine_dir: Path,
     k: int | None, threads: int = 1,
@@ -238,7 +316,11 @@ def blood_command(
 
 
 def run_experiment(
-    spec: Experiment, manifest: dict[str, Any], blood_version: str, threads: int = 1,
+    spec: Experiment,
+    manifest: dict[str, Any],
+    blood_version: str,
+    threads: int = 1,
+    engine_versions: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     dataset_dir = WORK_DIR / spec.dataset
     train = dataset_dir / "train.tsv"
@@ -282,6 +364,9 @@ def run_experiment(
                 "Rscript", str(ROOT / "benchmarks" / "run_ranger.R"),
                 spec.task, str(train), str(test), str(config_path), str(output_path),
             ]
+        elif engine in NATIVE_ENGINES:
+            command, _ = native_command(engine, spec, columns, train, test, engine_dir, k, threads)
+            output_path = engine_dir / "result.timing.json"
         else:
             raise AssertionError(engine)
 
@@ -290,9 +375,20 @@ def run_experiment(
         if not output_path.exists():
             raise RuntimeError(f"{engine} did not write {output_path}")
 
+        versions = engine_versions or {}
         if engine == "blood":
             result = load_blood_result(
                 engine_dir, spec, spec.task, k, train_truth, blood_version, threads
+            )
+        elif engine in NATIVE_ENGINES:
+            result = load_native_result(
+                engine,
+                engine_dir,
+                spec,
+                spec.task,
+                k,
+                versions.get(engine, "unknown"),
+                threads,
             )
         else:
             result = json.loads(output_path.read_text())
@@ -439,9 +535,10 @@ def build_report(
     threads = int(environment.get("threads", 1))
     thread_phrase = "one worker thread" if threads == 1 else f"{threads} worker threads"
     add(
-        "The same headerless numeric splits were fitted by three engines: a native Blood "
-        "implementation (`blood_forest`), scikit-learn's `RandomForestClassifier` / "
-        "`RandomForestRegressor`, and R's `ranger` package. All forests were built with "
+        "The same headerless numeric splits were fitted by the selected engines: Blood, "
+        "scikit-learn's `RandomForestClassifier` / `RandomForestRegressor`, R's `ranger`, "
+        "and native V, Rust, and Odin runners when selected. The native runners port the "
+        "same exact forest algorithm as Blood. All forests were built with "
         f"{thread_phrase}. Fit and predict times measure only the library call inside "
         "each engine process; process start-up, file reading and parsing are excluded. "
         "Peak RSS is the whole engine process's maximum resident set, so it includes the "
@@ -452,8 +549,15 @@ def build_report(
     add("")
     add("| Component | Value |")
     add("|---|---|")
-    for key in ("platform", "cpu", "memory", "threads", "blood", "python", "scikit_learn", "numpy", "r", "ranger"):
+    env_keys = ["platform", "cpu", "memory", "threads", "blood", "python", "scikit_learn", "numpy", "r", "ranger"]
+    env_keys.extend(engine for engine in NATIVE_ENGINES if engine in environment)
+    for key in env_keys:
         add(f"| {key} | {environment.get(key, 'unknown')} |")
+    add("")
+    add(
+        "Native build flags: Rust `cargo build --release`; V `-prod -cflags "
+        "'-ffp-contract=off'`; Odin `-o:speed`."
+    )
     add("")
     add("## Datasets and splits")
     add("")
@@ -653,7 +757,10 @@ def build_report(
     add("")
     add("```sh")
     add("uv sync --python 3.12")
-    add(f"uv run python -m benchmarks.run_benchmarks --threads {threads}")
+    engine_arg = ""
+    if tuple(ENGINES) != DEFAULT_ENGINES:
+        engine_arg = f" --engines {','.join(ENGINES)}"
+    add(f"uv run python -m benchmarks.run_benchmarks --threads {threads}{engine_arg}")
     add("```")
     add("")
     add(
@@ -698,31 +805,65 @@ def save_outputs(
 
 
 def main() -> int:
-    global RUNS_DIR, RESULTS_DIR
+    global ENGINES, RUNS_DIR, RESULTS_DIR
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--skip-build", action="store_true", help="use existing Blood runner binary")
+    parser.add_argument("--skip-build", action="store_true", help="use existing runners")
     parser.add_argument("--threads", type=int, default=1, help="worker threads per engine (default 1)")
+    parser.add_argument(
+        "--engines",
+        default="blood,scikit-learn,ranger",
+        help="comma-separated engines (blood,scikit-learn,ranger,rust,v,odin)",
+    )
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads must be at least 1")
+    try:
+        ENGINES = parse_engines(args.engines)
+    except ValueError as error:
+        parser.error(str(error))
+    has_native = any(engine in NATIVE_ENGINES for engine in ENGINES)
+    suffix = ""
+    if has_native:
+        suffix += "_lang"
     if args.threads > 1:
-        RUNS_DIR = ROOT / "benchmarks" / "work" / "runs_mt"
-        RESULTS_DIR = ROOT / "results" / "latest_mt"
+        suffix += "_mt"
+    if suffix:
+        RUNS_DIR = ROOT / "benchmarks" / "work" / f"runs{suffix}"
+        RESULTS_DIR = ROOT / "results" / f"latest{suffix}"
 
-    if args.skip_build and BLOOD_RUNNER.exists():
+    if "blood" in ENGINES:
+        if args.skip_build and BLOOD_RUNNER.exists():
+            compiler = find_blood_compiler()
+            blood_version = command_output([compiler, "--version"]) or "unknown"
+            print(f"Using existing {BLOOD_RUNNER.relative_to(ROOT)} ({blood_version})")
+        else:
+            blood_version = build_blood()
+    else:
         compiler = find_blood_compiler()
         blood_version = command_output([compiler, "--version"]) or "unknown"
-        print(f"Using existing {BLOOD_RUNNER.relative_to(ROOT)} ({blood_version})")
-    else:
-        blood_version = build_blood()
 
-    if shutil.which("Rscript") is None:
-        raise RuntimeError("Rscript is required for the ranger comparison")
-    ranger_check = command_output([
-        "Rscript", "-e", 'cat(as.character(packageVersion("ranger")))',
-    ])
-    if not ranger_check:
-        raise RuntimeError("R package ranger is required for the ranger comparison")
+    native_versions: dict[str, str] = {}
+    for engine in ENGINES:
+        if engine not in NATIVE_ENGINES:
+            continue
+        if args.skip_build:
+            if not runner_path(engine).exists():
+                raise RuntimeError(
+                    f"missing native runner {runner_path(engine)}; build it or omit --skip-build"
+                )
+        else:
+            build_native(engine)
+        native_versions[engine] = native_version(engine)
+
+    ranger_check = "not used"
+    if "ranger" in ENGINES:
+        if shutil.which("Rscript") is None:
+            raise RuntimeError("Rscript is required for the ranger comparison")
+        ranger_check = command_output([
+            "Rscript", "-e", 'cat(as.character(packageVersion("ranger")))',
+        ])
+        if not ranger_check:
+            raise RuntimeError("R package ranger is required for the ranger comparison")
 
     if RUNS_DIR.exists():
         shutil.rmtree(RUNS_DIR)
@@ -747,13 +888,22 @@ def main() -> int:
         "r": command_output(["Rscript", "-e", "cat(R.version.string)"]) or "unknown",
         "ranger": ranger_check,
     }
+    environment.update(native_versions)
+    engine_versions = {
+        "blood": blood_version,
+        "scikit-learn": str(sklearn.__version__),
+        "ranger": str(ranger_check),
+        **native_versions,
+    }
 
     all_records: list[dict[str, Any]] = []
     all_comparisons: dict[str, dict[str, Any]] = {}
     for spec in CORE_EXPERIMENTS:
         manifest = manifests[spec.dataset]
         print(f"Running {spec.name} ({spec.task}, {spec.trees} trees)...", flush=True)
-        records, comparisons = run_experiment(spec, manifest, blood_version, args.threads)
+        records, comparisons = run_experiment(
+            spec, manifest, blood_version, args.threads, engine_versions
+        )
         all_records.extend(records)
         all_comparisons[spec.name] = comparisons
 

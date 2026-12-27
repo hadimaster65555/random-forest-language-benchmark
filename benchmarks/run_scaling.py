@@ -14,6 +14,7 @@ import csv
 import json
 import platform
 import shutil
+import statistics
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +24,14 @@ import numpy as np
 import sklearn
 
 from benchmarks.prepare_scaling import prepare_scaling
-from benchmarks.specs import ENGINES
+from benchmarks.specs import ENGINES as DEFAULT_SPEC_ENGINES
+from benchmarks.native_runners import (
+    NATIVE_ENGINES,
+    build_native,
+    native_version,
+    parse_engines,
+    runner_path,
+)
 from benchmarks.run_benchmarks import (
     ROOT,
     build_blood,
@@ -35,24 +43,27 @@ from benchmarks.run_benchmarks import (
     run_measured,
 )
 
+ENGINES = DEFAULT_SPEC_ENGINES
 SCALE_RUNS_DIR = ROOT / "benchmarks" / "work" / "scaling" / "runs"
 SCALE_RESULTS_DIR = ROOT / "results" / "scaling"
 BLOOD_RUNNER = ROOT / "bin" / "blood_forest_runner"
 
 CSV_COLUMNS = [
     "experiment", "rows", "test_rows", "features", "engine", "version", "threads",
-    "train_ms", "predict_ms", "peak_rss_mib", "accuracy", "macro_f1",
-    "log_loss", "train_input_mib", "wall_s",
+    "trials", "train_ms", "train_s", "train_s_min", "train_s_max",
+    "predict_ms", "predict_ms_min", "predict_ms_max",
+    "peak_rss_mib", "peak_rss_mib_min", "peak_rss_mib_max",
+    "accuracy", "macro_f1", "log_loss", "train_input_mib", "wall_s",
 ]
 
 
 def load_result(
     engine: str, engine_dir: Path, result_path: Path, version: str,
 ) -> dict[str, Any]:
-    if engine == "blood":
+    if engine == "blood" or engine in NATIVE_ENGINES:
         timing = json.loads(result_path.read_text())
         result = {
-            "engine": "blood",
+            "engine": engine,
             "version": version,
             "task": "classification",
             "train_ns": int(timing["train_ns"]),
@@ -72,6 +83,8 @@ def run_dataset(
     dataset_name: str, dataset_info: dict[str, Any], manifest: dict[str, Any],
     config: dict[str, Any], config_path: Path, truth_test: np.ndarray,
     blood_version: str, threads: int = 1,
+    engine_versions: dict[str, str] | None = None,
+    trials: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     train_x = ROOT / dataset_info["train_features"]
     train_y = ROOT / dataset_info["train_targets"]
@@ -79,70 +92,129 @@ def run_dataset(
     exp_dir = SCALE_RUNS_DIR / dataset_name
     exp_dir.mkdir(parents=True, exist_ok=True)
 
+    all_runs: dict[str, list[dict[str, Any]]] = {engine: [] for engine in ENGINES}
+    raw_runs: dict[str, list[dict[str, Any]]] = {engine: [] for engine in ENGINES}
+    versions = engine_versions or {}
+
+    for trial in range(trials):
+        order = list(ENGINES)
+        shift = trial % len(order)
+        order = order[shift:] + order[:shift]
+        for engine in order:
+            engine_dir = exp_dir / f"trial_{trial}" / engine
+            engine_dir.mkdir(parents=True, exist_ok=True)
+            if engine == "blood":
+                prefix = engine_dir / "result"
+                command = [
+                    str(BLOOD_RUNNER), "classification-bin",
+                    str(train_x), str(train_y), str(test_x), str(prefix),
+                    str(config["trees"]), str(config["max_features"]), str(config["max_depth"]),
+                    str(config["min_samples_leaf"]), str(config["min_samples_split"]),
+                    "1" if config["bootstrap"] else "0",
+                    format(float(config["sample_fraction"]), ".17g"),
+                    str(config["seed"]), str(config["classes"]), str(config["features"]),
+                    str(threads),
+                ]
+                result_path = engine_dir / "result.timing.json"
+            elif engine == "scikit-learn":
+                result_path = engine_dir / "result.json"
+                command = [
+                    sys.executable, str(ROOT / "benchmarks" / "run_python_scaling.py"),
+                    str(train_x), str(train_y), str(test_x), str(config_path), str(result_path),
+                ]
+            elif engine == "ranger":
+                result_path = engine_dir / "result.json"
+                command = [
+                    "Rscript", str(ROOT / "benchmarks" / "run_ranger_scaling.R"),
+                    str(train_x), str(train_y), str(test_x), str(config_path), str(result_path),
+                ]
+            elif engine in NATIVE_ENGINES:
+                runner = runner_path(engine)
+                if not runner.exists():
+                    raise RuntimeError(f"missing native runner {runner}")
+                prefix = engine_dir / "result"
+                result_path = engine_dir / "result.timing.json"
+                command = [
+                    str(runner), "classification-bin",
+                    str(train_x), str(train_y), str(test_x), str(prefix),
+                    str(config["trees"]), str(config["max_features"]), str(config["max_depth"]),
+                    str(config["min_samples_leaf"]), str(config["min_samples_split"]),
+                    "1" if config["bootstrap"] else "0",
+                    format(float(config["sample_fraction"]), ".17g"),
+                    str(config["seed"]), str(config["classes"]), str(config["features"]),
+                    str(threads),
+                ]
+            else:
+                raise AssertionError(engine)
+
+            print(
+                f"  [{dataset_name}] trial {trial + 1}/{trials} {engine} ...",
+                flush=True,
+            )
+            peak_rss, wall_s = run_measured(command, engine_dir / "process.log", threads)
+            if not result_path.exists():
+                raise RuntimeError(f"{engine} did not write {result_path}")
+            version = versions.get(engine, blood_version)
+            result = load_result(engine, engine_dir, result_path, version)
+            raw_runs[engine].append(result)
+            metrics = classification_metrics(
+                result["labels"], result["probabilities"], truth_test, int(config["classes"])
+            )
+            train_input_mib = dataset_info["train_features_bytes"] / (1024 * 1024)
+            all_runs[engine].append({
+                "experiment": dataset_name,
+                "rows": int(dataset_info["rows"]),
+                "test_rows": int(manifest["test_rows"]),
+                "features": int(manifest["features"]),
+                "engine": engine,
+                "version": result.get("version", "unknown"),
+                "threads": threads,
+                "train_ns": int(result["train_ns"]),
+                "predict_ns": int(result["predict_ns"]),
+                "peak_rss_bytes": peak_rss,
+                "wall_s": wall_s,
+                "train_input_mib": train_input_mib,
+                **metrics,
+                "oob": None,
+            })
+
     records: list[dict[str, Any]] = []
     raw: dict[str, dict[str, Any]] = {}
-
     for engine in ENGINES:
-        engine_dir = exp_dir / engine
-        engine_dir.mkdir(parents=True, exist_ok=True)
-        if engine == "blood":
-            prefix = engine_dir / "result"
-            command = [
-                str(BLOOD_RUNNER), "classification-bin",
-                str(train_x), str(train_y), str(test_x), str(prefix),
-                str(config["trees"]), str(config["max_features"]), str(config["max_depth"]),
-                str(config["min_samples_leaf"]), str(config["min_samples_split"]),
-                "1" if config["bootstrap"] else "0",
-                format(float(config["sample_fraction"]), ".17g"),
-                str(config["seed"]), str(config["classes"]), str(config["features"]),
-                str(threads),
-            ]
-            result_path = engine_dir / "result.timing.json"
-        elif engine == "scikit-learn":
-            result_path = engine_dir / "result.json"
-            command = [
-                sys.executable, str(ROOT / "benchmarks" / "run_python_scaling.py"),
-                str(train_x), str(train_y), str(test_x), str(config_path), str(result_path),
-            ]
-        elif engine == "ranger":
-            result_path = engine_dir / "result.json"
-            command = [
-                "Rscript", str(ROOT / "benchmarks" / "run_ranger_scaling.R"),
-                str(train_x), str(train_y), str(test_x), str(config_path), str(result_path),
-            ]
-        else:
-            raise AssertionError(engine)
-
-        print(f"  [{dataset_name}] {engine} ...", flush=True)
-        peak_rss, wall_s = run_measured(command, engine_dir / "process.log", threads)
-        if not result_path.exists():
-            raise RuntimeError(f"{engine} did not write {result_path}")
-        result = load_result(engine, engine_dir, result_path, blood_version)
-        raw[engine] = result
-        metrics = classification_metrics(
-            result["labels"], result["probabilities"], truth_test, int(config["classes"])
+        runs = all_runs[engine]
+        train_ns = int(round(statistics.median([r["train_ns"] for r in runs])))
+        predict_ns = int(round(statistics.median([r["predict_ns"] for r in runs])))
+        rss_values = [r["peak_rss_bytes"] for r in runs if r["peak_rss_bytes"] is not None]
+        peak_rss = int(round(statistics.median(rss_values))) if rss_values else None
+        wall_values = [r["wall_s"] for r in runs]
+        wall_s = statistics.median(wall_values)
+        # Choose the run closest to the median fit time for metrics and raw predictions.
+        chosen_index = min(
+            range(len(runs)),
+            key=lambda index: abs(runs[index]["train_ns"] - train_ns),
         )
-        train_input_mib = dataset_info["train_features_bytes"] / (1024 * 1024)
+        chosen = runs[chosen_index]
+        raw[engine] = raw_runs[engine][chosen_index]
+        train_values = [r["train_ns"] for r in runs]
+        predict_values = [r["predict_ns"] for r in runs]
         records.append({
-            "experiment": dataset_name,
-            "rows": int(dataset_info["rows"]),
-            "test_rows": int(manifest["test_rows"]),
-            "features": int(manifest["features"]),
-            "engine": engine,
-            "version": result.get("version", "unknown"),
-            "threads": threads,
-            "train_ns": int(result["train_ns"]),
-            "predict_ns": int(result["predict_ns"]),
-            "train_ms": int(result["train_ns"]) / 1e6,
-            "predict_ms": int(result["predict_ns"]) / 1e6,
-            "train_s": int(result["train_ns"]) / 1e9,
-            "predict_s": int(result["predict_ns"]) / 1e9,
+            **chosen,
+            "trials": trials,
+            "train_ns": train_ns,
+            "predict_ns": predict_ns,
+            "train_ms": train_ns / 1e6,
+            "predict_ms": predict_ns / 1e6,
+            "train_s": train_ns / 1e9,
+            "predict_s": predict_ns / 1e9,
+            "train_s_min": min(train_values) / 1e9,
+            "train_s_max": max(train_values) / 1e9,
+            "predict_ms_min": min(predict_values) / 1e6,
+            "predict_ms_max": max(predict_values) / 1e6,
             "peak_rss_bytes": peak_rss,
             "peak_rss_mib": None if peak_rss is None else peak_rss / (1024 * 1024),
+            "peak_rss_mib_min": None if not rss_values else min(rss_values) / (1024 * 1024),
+            "peak_rss_mib_max": None if not rss_values else max(rss_values) / (1024 * 1024),
             "wall_s": wall_s,
-            "train_input_mib": train_input_mib,
-            **metrics,
-            "oob": None,
         })
 
     comparisons: dict[str, dict[str, Any]] = {}
@@ -182,16 +254,42 @@ def build_scaling_report(
     add(f"Generated {generated_at} on {environment['platform']} ({environment['cpu']}, {environment['memory']}).")
     add("")
     threads = int(environment.get("threads", 1))
+    trials = int(environment.get("trials", 1))
     thread_phrase = "one worker thread" if threads == 1 else f"{threads} worker threads"
+    trial_phrase = "one run per cell" if trials == 1 else f"median of {trials} runs per cell"
     add("## Setup")
     add("")
     add(
         "This suite measures how Blood, scikit-learn and ranger scale when only the "
         "training row count changes. All rows have **100 numeric columns**. Every engine "
         "receives the same little-endian float64 matrix files, shares the same **100,000-row "
-        f"held-out test set**, and uses identical forest settings on {thread_phrase}."
+        f"held-out test set**, and uses identical forest settings on {thread_phrase}. "
+        "The V, Rust, and Odin runners are native ports of the same exact forest algorithm; "
+        "they accept the same binary inputs, include the same feature validation in their "
+        "timed fit/predict calls, and write the same timing and prediction files."
     )
     add("")
+    engine_rows = []
+    for name, key in (
+        ("blood", "blood"),
+        ("scikit-learn", "scikit_learn"),
+        ("ranger", "ranger"),
+        ("rust", "rust"),
+        ("v", "v"),
+        ("odin", "odin"),
+    ):
+        if key in environment and environment[key] not in ("not used", None, "unknown"):
+            engine_rows.append([name, str(environment[key])])
+    if engine_rows:
+        add("### Engine versions")
+        add("")
+        add(markdown_table(["Engine", "Version"], engine_rows))
+        add("")
+        add(
+            "Native build flags: Rust `cargo build --release`; V `-prod -cflags "
+            "'-ffp-contract=off'`; Odin `-o:speed`."
+        )
+        add("")
     add("### Synthetic data")
     add("")
     add(
@@ -227,9 +325,9 @@ def build_scaling_report(
         ["Setting", "Value", "Notes"],
         [
             ["Trees", str(params["trees"]), "first-party, built by each engine"],
-            ["Features tried per split", str(params["max_features"]), "Blood max_features = sklearn max_features = ranger mtry"],
+            ["Features tried per split", str(params["max_features"]), "Blood/V/Rust/Odin max_features = sklearn max_features = ranger mtry"],
             ["Max depth", str(params["max_depth"]), "8 splits from root to leaf at most"],
-            ["Min samples per leaf", str(params["min_samples_leaf"]), "Blood/sklearn min_samples_leaf; ranger min.bucket"],
+            ["Min samples per leaf", str(params["min_samples_leaf"]), "Blood/V/Rust/Odin/sklearn min_samples_leaf; ranger min.bucket"],
             ["Min samples to split", str(params["min_samples_split"]), "mapped to ranger min.node.size = 99"],
             ["Bootstrap", "yes", "sample with replacement per tree"],
             ["Sample fraction", f"{params['sample_fraction']:.2f}", "per-tree bootstrap draw: 1K, 10K, 50K, 100K rows"],
@@ -256,9 +354,10 @@ def build_scaling_report(
     add(
         "- **Fit (s)** is only the library `fit` call after the whole training matrix is "
         f"loaded: Blood `{blood_fit}`; scikit-learn `RandomForestClassifier.fit`; "
-        "ranger `ranger(...)`.\n"
+        "ranger `ranger(...)`; V/Rust/Odin native forest fit functions.\n"
         "- **Inference (ms)** is only the prediction call on the shared 100K-row test "
-        f"matrix: Blood `{blood_predict}`; scikit-learn `predict_proba`; ranger `predict`. "
+        f"matrix: Blood `{blood_predict}`; scikit-learn `predict_proba`; ranger `predict`; "
+        "V/Rust/Odin native forest prediction functions. "
         "Both probability and class-label argmax are computed in Python/R/Blood outside "
         "the prediction timer after probabilities are returned.\n"
         "- **Peak RSS (MiB)** is each engine process's maximum resident set measured by "
@@ -266,7 +365,7 @@ def build_scaling_report(
         "memory, not model-only memory. Blood streams the binary matrix in bounded chunks; "
         "scikit-learn uses NumPy `fromfile`; ranger uses `readBin` and a transpose. "
         "Loading time is excluded from fit timings but included in peak RSS.\n"
-        f"- **One run per cell**; no confidence intervals. Timings use {thread_phrase}."
+        f"- **{trial_phrase}**; no confidence intervals. Timings use {thread_phrase}."
     )
     add("")
 
@@ -289,52 +388,50 @@ def build_scaling_report(
         main_rows,
     ))
     add("")
+    engine_names = list(ENGINES)
     add("### Fit time matrix (seconds)")
     add("")
     fit_rows = []
     for name in dataset_names:
-        recs = [record_for(records, name, engine) for engine in ENGINES]
+        recs = [record_for(records, name, engine) for engine in engine_names]
         fit_rows.append([f"{recs[0]['rows']:,}"] + [fmt(r["train_s"], 3) for r in recs])
-    add(markdown_table(["Training rows", "Blood", "scikit-learn", "ranger"], fit_rows))
+    add(markdown_table(["Training rows"] + engine_names, fit_rows))
     add("")
     add("### Inference time matrix (milliseconds, shared 100K-row test)")
     add("")
     infer_rows = []
     for name in dataset_names:
-        recs = [record_for(records, name, engine) for engine in ENGINES]
+        recs = [record_for(records, name, engine) for engine in engine_names]
         infer_rows.append([f"{recs[0]['rows']:,}"] + [fmt(r["predict_ms"], 2) for r in recs])
-    add(markdown_table(["Training rows", "Blood", "scikit-learn", "ranger"], infer_rows))
+    add(markdown_table(["Training rows"] + engine_names, infer_rows))
     add("")
     add("### Peak process RSS matrix (MiB)")
     add("")
     rss_rows = []
     for name in dataset_names:
-        recs = [record_for(records, name, engine) for engine in ENGINES]
-        rss_rows.append([
-            f"{recs[0]['rows']:,}", fmt(recs[0]["train_input_mib"], 1),
-            fmt(recs[0]["peak_rss_mib"], 1), fmt(recs[1]["peak_rss_mib"], 1),
-            fmt(recs[2]["peak_rss_mib"], 1),
-        ])
+        recs = [record_for(records, name, engine) for engine in engine_names]
+        rss_rows.append(
+            [f"{recs[0]['rows']:,}", fmt(recs[0]["train_input_mib"], 1)]
+            + [fmt(r["peak_rss_mib"], 1) for r in recs]
+        )
     add(markdown_table(
-        ["Training rows", "Input feature file (MiB)", "Blood", "scikit-learn", "ranger"],
+        ["Training rows", "Input feature file (MiB)"] + engine_names,
         rss_rows,
     ))
     add("")
     add("### Held-out label agreement")
     add("")
+    base_engine = "blood" if "blood" in engine_names else engine_names[0]
+    other_engines = [engine for engine in engine_names if engine != base_engine]
     agree_rows = []
     for name in dataset_names:
         comp = comparisons[name]
-        agree_rows.append([
-            name,
-            fmt(comp["blood vs scikit-learn"]["label_agreement"], 4),
-            fmt(comp["blood vs ranger"]["label_agreement"], 4),
-            fmt(comp["scikit-learn vs ranger"]["label_agreement"], 4),
-        ])
-    add(markdown_table(
-        ["Dataset", "Blood vs sklearn", "Blood vs ranger", "sklearn vs ranger"],
-        agree_rows,
-    ))
+        row = [name]
+        for engine in other_engines:
+            key = f"{base_engine} vs {engine}"
+            row.append(fmt(comp[key]["label_agreement"], 4) if key in comp else "—")
+        agree_rows.append(row)
+    add(markdown_table(["Dataset"] + [f"{base_engine} vs {engine}" for engine in other_engines], agree_rows))
     add("")
     add(
         "Agreement is measured on the shared test labels. Forests with independent RNG "
@@ -348,7 +445,7 @@ def build_scaling_report(
     first_name = dataset_names[0]
     last_name = dataset_names[-1]
     bullets = []
-    for engine in ENGINES:
+    for engine in engine_names:
         a = record_for(records, first_name, engine)
         b = record_for(records, last_name, engine)
         fit_ratio = b["train_s"] / a["train_s"] if a["train_s"] else float("nan")
@@ -363,7 +460,7 @@ def build_scaling_report(
     lines.extend(bullets)
     add("")
     for name in dataset_names:
-        recs = [record_for(records, name, engine) for engine in ENGINES]
+        recs = [record_for(records, name, engine) for engine in engine_names]
         rows = recs[0]["rows"]
         fastest_fit = min(recs, key=lambda r: r["train_s"])
         fastest_infer = min(recs, key=lambda r: r["predict_ms"])
@@ -378,6 +475,28 @@ def build_scaling_report(
             f"{best_acc['engine']} ({fmt(best_acc['accuracy'], 4)})."
         )
     add("")
+    if trials > 1:
+        add(f"### Run-to-run spread at {last_name} (median [min–max])")
+        add("")
+        spread_rows = []
+        for engine in engine_names:
+            rec = record_for(records, last_name, engine)
+            spread_rows.append([
+                engine,
+                f"{fmt(rec['train_s'], 3)} [{fmt(rec['train_s_min'], 3)}–{fmt(rec['train_s_max'], 3)}]",
+                f"{fmt(rec['predict_ms'], 2)} [{fmt(rec['predict_ms_min'], 2)}–{fmt(rec['predict_ms_max'], 2)}]",
+                f"{fmt(rec['peak_rss_mib'], 1)} [{fmt(rec['peak_rss_mib_min'], 1)}–{fmt(rec['peak_rss_mib_max'], 1)}]",
+            ])
+        add(markdown_table(
+            ["Engine", "Fit s", "Infer ms", "Peak RSS MiB"],
+            spread_rows,
+        ))
+        add("")
+        add(
+            "Each cell is the median of the repeated trials; brackets show the minimum and "
+            "maximum observed values. All per-trial records are kept in the results JSON."
+        )
+        add("")
     add("## Caveats")
     add("")
     add(
@@ -389,9 +508,10 @@ def build_scaling_report(
         "- Peak RSS is dominated by holding the input matrix. The 1M-row feature matrix "
         "alone is 762.9 MiB; process runtimes, copies and engine loaders add overhead. "
         "This is not an isolated model-object memory measurement.\n"
-        "- scikit-learn uses float32 copies for tree building internally; Blood and ranger "
-        "use float64. Separate RNG streams mean bootstrap samples and feature draws differ "
-        "between engines even with the same seed.\n"
+        "- scikit-learn uses float32 copies for tree building internally; Blood, ranger, V, "
+        "Rust, and Odin use float64. Separate RNG streams mean bootstrap samples and feature "
+        "draws differ between library engines even with the same seed. Blood/V/Rust/Odin "
+        "port the same RNG and tree logic, so their predictions can match exactly.\n"
         "- These numbers come from a single run on an 8 GiB Apple M1. R's elapsed timer is "
         "millisecond-resolution, and asynchronous page-cache state can affect wall-clock "
         "values. Rerun on the target hardware before drawing deployment conclusions.\n"
@@ -402,7 +522,10 @@ def build_scaling_report(
     add("## Reproduce")
     add("")
     add("```sh")
-    add(f"uv run python -m benchmarks.run_scaling --force-data --threads {threads}")
+    engine_arg = ""
+    if tuple(ENGINES) != DEFAULT_SPEC_ENGINES:
+        engine_arg = f" --engines {','.join(ENGINES)}"
+    add(f"uv run python -m benchmarks.run_scaling --force-data --threads {threads} --trials {trials}{engine_arg}")
     add("```")
     add("")
     add(
@@ -443,17 +566,35 @@ def save_outputs(
 
 
 def main() -> int:
-    global SCALE_RUNS_DIR, SCALE_RESULTS_DIR
+    global ENGINES, SCALE_RUNS_DIR, SCALE_RESULTS_DIR
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--skip-build", action="store_true", help="reuse existing Blood release runner")
+    parser.add_argument("--skip-build", action="store_true", help="reuse existing runners")
     parser.add_argument("--force-data", action="store_true", help="regenerate ~1.4 GB scaling inputs")
     parser.add_argument("--threads", type=int, default=1, help="worker threads per engine (default 1)")
+    parser.add_argument("--trials", type=int, default=1, help="repeated runs per cell (default 1)")
+    parser.add_argument(
+        "--engines",
+        default="blood,scikit-learn,ranger",
+        help="comma-separated engines (blood,scikit-learn,ranger,rust,v,odin)",
+    )
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads must be at least 1")
+    if args.trials < 1:
+        parser.error("--trials must be at least 1")
+    try:
+        ENGINES = parse_engines(args.engines)
+    except ValueError as error:
+        parser.error(str(error))
+    has_native = any(engine in NATIVE_ENGINES for engine in ENGINES)
+    suffix = ""
+    if has_native:
+        suffix += "_lang"
     if args.threads > 1:
-        SCALE_RUNS_DIR = ROOT / "benchmarks" / "work" / "scaling" / "runs_mt"
-        SCALE_RESULTS_DIR = ROOT / "results" / "scaling_mt"
+        suffix += "_mt"
+    if suffix:
+        SCALE_RUNS_DIR = ROOT / "benchmarks" / "work" / "scaling" / f"runs{suffix}"
+        SCALE_RESULTS_DIR = ROOT / "results" / f"scaling{suffix}"
 
     if args.skip_build and BLOOD_RUNNER.exists():
         compiler = find_blood_compiler()
@@ -461,11 +602,26 @@ def main() -> int:
     else:
         blood_version = build_blood()
 
-    if shutil.which("Rscript") is None:
-        raise RuntimeError("Rscript is required for the ranger scaling comparison")
-    ranger_check = command_output(["Rscript", "-e", 'cat(as.character(packageVersion("ranger")))'])
-    if not ranger_check:
-        raise RuntimeError("R package ranger is required")
+    native_versions: dict[str, str] = {}
+    for engine in ENGINES:
+        if engine not in NATIVE_ENGINES:
+            continue
+        if args.skip_build:
+            if not runner_path(engine).exists():
+                raise RuntimeError(
+                    f"missing native runner {runner_path(engine)}; build it or omit --skip-build"
+                )
+        else:
+            build_native(engine)
+        native_versions[engine] = native_version(engine)
+
+    ranger_check = "not used"
+    if "ranger" in ENGINES:
+        if shutil.which("Rscript") is None:
+            raise RuntimeError("Rscript is required for the ranger scaling comparison")
+        ranger_check = command_output(["Rscript", "-e", 'cat(as.character(packageVersion("ranger")))'])
+        if not ranger_check:
+            raise RuntimeError("R package ranger is required")
 
     manifest = prepare_scaling(force=args.force_data)
     truth_test = np.fromfile(ROOT / manifest["test_targets"], dtype="<f8")
@@ -488,12 +644,20 @@ def main() -> int:
             if memory_bytes and memory_bytes.isdigit() else "unknown"
         ),
         "threads": args.threads,
+        "trials": args.trials,
         "blood": blood_version,
         "python": platform.python_version(),
         "scikit_learn": sklearn.__version__,
         "numpy": np.__version__,
         "r": command_output(["Rscript", "-e", "cat(R.version.string)"]) or "unknown",
         "ranger": ranger_check,
+    }
+    environment.update(native_versions)
+    engine_versions = {
+        "blood": blood_version,
+        "scikit-learn": str(sklearn.__version__),
+        "ranger": str(ranger_check),
+        **native_versions,
     }
 
     records: list[dict[str, Any]] = []
@@ -519,7 +683,16 @@ def main() -> int:
         config_path.write_text(json.dumps(config, indent=2) + "\n")
         print(f"Running {name}: {info['rows']:,} rows × {manifest['features']} columns ...", flush=True)
         recs, comps = run_dataset(
-            name, info, manifest, config, config_path, truth_test, blood_version, args.threads
+            name,
+            info,
+            manifest,
+            config,
+            config_path,
+            truth_test,
+            blood_version,
+            args.threads,
+            engine_versions,
+            args.trials,
         )
         records.extend(recs)
         comparisons[name] = comps
